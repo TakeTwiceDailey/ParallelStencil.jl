@@ -54,7 +54,7 @@ end
 #TODO: add input check and errors
 # TODO: create a run time check for requirement: 
 # In order to be able to read the data into shared memory in only two statements, the number of threads must be at least half of the size of the shared memory block plus halo; thus, the total number of threads in each dimension must equal the range length, as else there would be smaller thread blocks at the boundaries (threads overlapping the range are sent home). These smaller blocks would be likely not to match the criteria for a correct reading of the data to shared memory. In summary the following requirements must be matched: @gridDim().x*@blockDim().x - $rangelength_x == 0; @gridDim().y*@blockDim().y - $rangelength_y > 0
-function memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Module, indices::Union{Symbol,Expr}, optvars::Union{Expr,Symbol}, loopdim::Integer, loopsize::Integer, optranges::Union{Nothing, NamedTuple{t, <:NTuple{N,NTuple{3,UnitRange}} where N} where t}, optranges_length::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_front::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_by_access_count::Union{Nothing, NamedTuple{t, <:Any} where t}, use_shmemhalos::Union{Nothing, NamedTuple{t, <:NTuple{N,Bool} where N} where t}, optimize_halo_read::Bool, useprivate::Bool, body::Expr; package::Symbol=get_package(caller))
+function memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Module, indices::Union{Symbol,Expr}, optvars::Union{Expr,Symbol}, loopdim::Integer, loopsize::Integer, optranges::Union{Nothing, NamedTuple{t, <:NTuple{N,NTuple{3,UnitRange}} where N} where t}, optranges_length::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_front::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_by_access_count::Union{Nothing, NamedTuple{t, <:Any} where t}, use_shmemhalos::Union{Nothing, NamedTuple{t, <:NTuple{N,Bool} where N} where t}, optimize_halo_read::Bool, useprivate::Bool, body::Expr; package::Symbol=get_package(caller), inplacevars::Tuple=())
     optvars        = Tuple(extract_tuple(optvars)) #TODO: make this function actually return directly a tuple rather than an array
     use_optvars    = (optvars != ())
     indices        = Tuple(extract_tuple(indices))
@@ -64,13 +64,15 @@ function memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Modul
     if length(indices) ∉ (2, 3) @IncoherentArgumentError("incoherent arguments memopt in @parallel[_indices] <kernel>: optimization can only be applied in 2-D and 3-D @parallel kernels and @parallel_indices kernels.") end
     if loopdim != length(indices) @IncoherentArgumentError("incoherent arguments memopt in @parallel[_indices] <kernel>: two-index kernels require `loopdim=2` and three-index kernels require `loopdim=3`.") end
     if loopdim == 2 && !isnothing(use_shmemhalos) @IncoherentArgumentError("incoherent arguments memopt in @parallel[_indices] <kernel>: shared-memory-related keywords are not supported for two-index memory-optimized kernels.") end
+    check_inplace_memopt_args(inplacevars, optvars, loopdim, optranges, optranges_length, optranges_drop_front, optranges_drop_by_access_count)
     if optvars == (Symbol(""),)
         optvars = Tuple(A for A in keys(readonlyvars) if isa(dotted_expr_to_symbol(A), Symbol))
-        if length(optvars) > MAX_AUTO_OPTVARS
+        nb_auto_optvars_max = max(MAX_AUTO_OPTVARS - length(inplacevars), 0) # NOTE: in-place arrays are always optimized (required for correctness) and therefore count against the maximum number of automatically selected optvars.
+        if length(optvars) > nb_auto_optvars_max
             if AUTO_OPTVARS_DROP_LEAST_ACCESSED
-                optvars = Tuple(collect(Iterators.take(sort(collect(optvars); by=A->readonlyvars[A], rev=true), MAX_AUTO_OPTVARS)))
+                optvars = Tuple(collect(Iterators.take(sort(collect(optvars); by=A->readonlyvars[A], rev=true), nb_auto_optvars_max)))
             else
-                optvars = Tuple(collect(Iterators.take(optvars, MAX_AUTO_OPTVARS)))
+                optvars = Tuple(collect(Iterators.take(optvars, nb_auto_optvars_max)))
             end
         end
     else
@@ -78,6 +80,8 @@ function memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Modul
             if !haskey(readonlyvars, A) @IncoherentArgumentError("incoherent argument memopt in @parallel[_indices] <kernel>: optimization can only be applied to arrays that are only read within the kernel (not applicable to: $A).") end
         end
     end
+    optvars     = (inplacevars..., optvars...)
+    use_optvars = use_optvars || !isempty(inplacevars)
     if (package ∉ SUPPORTED_PACKAGES) @KeywordArgumentError("$ERRMSG_UNSUPPORTED_PACKAGE (obtained: $package).") end
     if     (package == PKG_CUDA)                 int_type = INT_CUDA
     elseif (package == PKG_AMDGPU)               int_type = INT_AMDGPU
@@ -87,8 +91,10 @@ function memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Modul
     elseif (package == PKG_POLYESTER)            int_type = INT_POLYESTER
     end
     body                  = eval_offsets(caller, body, indices, int_type)
-    offsets, offsets_by_z = extract_offsets(caller, body, indices, int_type, optvars, loopdim)
+    inplace_write_offsets = analyze_inplacevars(caller, body, indices, int_type, inplacevars)
+    offsets, offsets_by_z = extract_offsets(caller, body, indices, int_type, optvars, loopdim) # NOTE: the write location of an in-place array is included in its offsets (the left-hand side is still visible here); this guarantees that the cached z-window of an in-place array reaches at least up to the plane being written, so that no plane is (re-)read from global memory after this block has overwritten it.
     optvars               = remove_single_point_optvars(optvars, optranges, offsets, offsets_by_z)
+    inplace_optvars       = Tuple(A for A in optvars if A ∈ inplacevars) # NOTE: in-place arrays that are only accessed at their write location ("pointwise", e.g. `dU[ix,iy,iz] = a*dU[ix,iy,iz] + ...`) have just been removed from optvars: they are only accessed by the thread that writes them and need therefore neither caching nor any other special treatment.
     compute_capability          = get_compute_capability(package)
     length_default              = (compute_capability >= v"8") ? OPTRANGES_LENGTH_DEFAULT_NEW : OPTRANGES_LENGTH_DEFAULT_OLD
     optvar_syms                 = Tuple(dotted_expr_to_symbol(A) for A in optvars)
@@ -96,7 +102,8 @@ function memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Modul
     explicit_length_syms        = (!isnothing(optranges_length)          && isa(optranges_length, NamedTuple))    ? Tuple(filter(s -> haskey(optranges_length, s),          optvar_syms)) : ()
     explicit_drop_front_syms    = (!isnothing(optranges_drop_front)      && isa(optranges_drop_front, NamedTuple))  ? Tuple(filter(s -> haskey(optranges_drop_front, s),      optvar_syms)) : ()
     explicit_drop_by_count_syms = (!isnothing(optranges_drop_by_access_count) && isa(optranges_drop_by_access_count, NamedTuple)) ? Tuple(filter(s -> haskey(optranges_drop_by_access_count, s), optvar_syms)) : ()
-    length_pairs        = [(s, (s ∈ explicit_length_syms        ? getproperty(optranges_length, s)          : length_default)) for s in optvar_syms]
+    inplace_syms        = Tuple(dotted_expr_to_symbol(A) for A in inplace_optvars)
+    length_pairs        = [(s, (s ∈ inplace_syms ? Inf : s ∈ explicit_length_syms ? getproperty(optranges_length, s) : length_default)) for s in optvar_syms]
     drop_front_pairs    = [(s, (s ∈ explicit_drop_front_syms    ? getproperty(optranges_drop_front, s)      : OPTRANGES_DROP_FRONT_DEFAULT))         for s in optvar_syms]
     drop_by_count_pairs = [(s, (s ∈ explicit_drop_by_count_syms ? getproperty(optranges_drop_by_access_count, s) : OPTRANGES_DROP_BY_ACCESS_COUNT_DEFAULT)) for s in optvar_syms]
     optranges_length_resolved        = NamedTuple{Tuple(first.(length_pairs))}(Tuple(last.(length_pairs)))
@@ -104,7 +111,11 @@ function memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Modul
     optranges_drop_by_count_resolved   = NamedTuple{Tuple(first.(drop_by_count_pairs))}(Tuple(last.(drop_by_count_pairs)))
     if (length(optvars)==0) && use_optvars @IncoherentArgumentError("incoherent argument memopt in @parallel[_indices] <kernel>: optimization can only be applied if there is at least one array that is read-only within the kernel (and accessed with a multi-point stencil). Set memopt=false for this kernel, or set optvars=() to use the z-loop only (no register queues).") end
     optranges             = define_optranges(optranges, optvars, offsets, int_type, package, optranges_length_resolved, optranges_drop_front_resolved, optranges_drop_by_count_resolved, explicit_optranges_syms, explicit_length_syms, explicit_drop_front_syms, explicit_drop_by_count_syms)
+    for A in inplace_optvars
+        optranges[A] = (typemin(int_type):typemax(int_type), typemin(int_type):typemax(int_type), typemin(int_type):typemax(int_type)) # NOTE: every read of an in-place array must be served from the register queues or shared memory (which hold the values from before any write); reads left to global memory could observe values already overwritten by this kernel.
+    end
     regqueue_heads, regqueue_tails, offset_mins, offset_maxs, nb_regs_heads, nb_regs_tails = define_regqueues(offsets, optranges, optvars, indices, int_type, loopdim)
+    body = protect_inplace_writes(body, inplacevars)
 
     if loopdim == 2
                 loopentrys = Dict(A => 1 - (offset_maxs[A][2] - offset_mins[A][2]) for A in optvars)
@@ -264,6 +275,7 @@ $((
         end
 
         privatevars, body = define_privatevars(caller, body, indices, readonlyvars, int_type; useprivate=useprivate)
+        check_inplace_reads_cached(body, inplace_optvars, indices)
 
         nb_indexing_vars = 1 + 14*length(keys(shmem_index_groups)) # TODO: a group must not be counted if none of the variables uses the shmem indices symbols.
         nb_cell_vars     = sum(values(nb_regs_heads)) + sum(values(nb_regs_tails))
@@ -620,6 +632,7 @@ $(( # NOTE: the if statement is not needed here as we only deal with registers
     else
         @ArgumentError("memopt: only loopdim=3 is currently supported.")
     end
+    body = restore_inplace_writes(body)
     store_metadata(metadata_module, is_parallel_kernel, caller, offset_mins, offset_maxs, offsets, optvars, shmem_optvars, use_any_shmem, loopdim, loopsize, optranges, use_shmemhalos, useprivate, optranges_length_resolved, optranges_drop_front_resolved, optranges_drop_by_count_resolved, explicit_length_syms, explicit_drop_front_syms, explicit_drop_by_count_syms)
     # @show QuoteNode(ParallelKernel.simplify_varnames!(ParallelKernel.remove_linenumbernodes!(deepcopy(body))))
     return body
@@ -649,6 +662,121 @@ end
 
 
 ## HELPER FUNCTIONS
+
+## FUNCTIONS FOR IN-PLACE UPDATES
+
+function check_inplace_memopt_args(inplacevars::Tuple, optvars::Tuple, loopdim::Integer, optranges, optranges_length, optranges_drop_front, optranges_drop_by_access_count)
+    if isempty(inplacevars) return end
+    context = "incoherent arguments memopt in @parallel[_indices] <kernel>"
+    if loopdim != 3 @IncoherentArgumentError("$context: in-place updates (keyword argument `inplace`) are currently only supported for three-index memory-optimized kernels (`loopdim=3`).") end
+    for A in inplacevars
+        sym_A = dotted_expr_to_symbol(A)
+        if A ∈ optvars @IncoherentArgumentError("$context: the in-place array $A must not be listed in `optvars` (in-place arrays are always optimized).") end
+        for (kwname, kwvalue) in ((:optranges, optranges), (:optranges_length, optranges_length), (:optranges_drop_front, optranges_drop_front), (:optranges_drop_by_access_count, optranges_drop_by_access_count))
+            if isa(kwvalue, NamedTuple) && haskey(kwvalue, sym_A)
+                @IncoherentArgumentError("$context: `$kwname` must not be set for the in-place array $A (all accesses of an in-place array must be optimized in order to guarantee that only values from before the kernel launch are read).")
+            end
+        end
+    end
+end
+
+function compute_access_offsets(caller::Module, indices_expr, indices::NTuple{N,<:Union{Symbol,Expr}} where N, int_type::Type{<:Integer})
+    return Tuple(int_type(eval_arg(caller, substitute(indices_expr[i], indices[i], 0))) for i = 1:length(indices))
+end
+
+is_array_element_assignment(ex) = isa(ex, Expr) && ex.head ∈ (:(=), :(.=)) && length(ex.args) == 2 && isa(ex.args[1], Expr) && ex.args[1].head == :ref # NOTE: required in addition to `@capture`, which also matches a block containing a single assignment.
+is_compound_assignment(ex) = isa(ex, Expr) && endswith(string(ex.head), "=") && ex.head ∉ (:(=), :(.=)) && length(ex.args) == 2 # e.g. `+=`, `-=`, `.*=`
+
+# Validate the accesses of the in-place arrays and return the location (offsets relative to the parallel indices) where each of them is written.
+function analyze_inplacevars(caller::Module, body::Expr, indices::NTuple{N,<:Union{Symbol,Expr}} where N, int_type::Type{<:Integer}, inplacevars::Tuple)
+    write_offsets = Dict{Any, Any}()
+    if isempty(inplacevars) return write_offsets end
+    context = "incoherent arguments memopt in @parallel[_indices] <kernel>"
+    postwalk(body) do ex
+        if is_compound_assignment(ex) && @capture(ex.args[1], A_[indices_expr__]) && ParallelStencil.ParallelKernel.strip_parent(A) ∈ inplacevars
+            @IncoherentArgumentError("$context: compound assignments (`$(ex.head)`) to the in-place array $(ParallelStencil.ParallelKernel.strip_parent(A)) are not supported; write the update explicitly (e.g. `A[ix,iy,iz] = A[ix,iy,iz] + ...` instead of `A[ix,iy,iz] += ...`).")
+        end
+        if is_array_element_assignment(ex) && @capture(ex, (A_[indices_expr__] = rhs_) | (A_[indices_expr__] .= rhs_))
+            lhs = ex.args[1]
+            A = ParallelStencil.ParallelKernel.strip_parent(A)
+            if A ∈ inplacevars
+                if !is_stencil_access(lhs, indices...) @IncoherentArgumentError("$context: the in-place array $A must be written using all parallel indices (obtained: $lhs).") end
+                offsets = compute_access_offsets(caller, indices_expr, indices, int_type)
+                if haskey(write_offsets, A) && write_offsets[A] != offsets
+                    @IncoherentArgumentError("$context: the in-place array $A must be written at exactly one location relative to the parallel indices (obtained offsets $(write_offsets[A]) and $offsets).")
+                end
+                write_offsets[A] = offsets
+            end
+        end
+        if @capture(ex, A_[indices_expr__]) && ParallelStencil.ParallelKernel.strip_parent(A) ∈ inplacevars && !is_stencil_access(ex, indices...)
+            @IncoherentArgumentError("$context: the in-place array $(ParallelStencil.ParallelKernel.strip_parent(A)) must only be accessed using all parallel indices (obtained: $ex).")
+        end
+        return ex
+    end
+    for A in inplacevars
+        if !haskey(write_offsets, A) @IncoherentArgumentError("$context: the in-place array $A is not written in the kernel (list arrays that are only read in `optvars` instead).") end
+    end
+    check_inplace_no_read_after_write(body, inplacevars)
+    return write_offsets
+end
+
+# An in-place array must not be read after it has been written (in evaluation order of the kernel body): all reads must see the values from before the kernel launch. Without this rule, a read after the write would return the old value if the array is cached on-chip, but the new value if it is accessed only at its write location (not cached), which would be inconsistent.
+function check_inplace_no_read_after_write(body::Expr, inplacevars::Tuple)
+    written = Set{Any}()
+    function visit(ex)
+        if is_array_element_assignment(ex)
+            visit(ex.args[2])                         # NOTE: the right-hand side is evaluated before the write.
+            foreach(visit, ex.args[1].args[2:end])    # NOTE: the indices of the written element.
+            A = ParallelStencil.ParallelKernel.strip_parent(ex.args[1].args[1])
+            if (A ∈ inplacevars) push!(written, A) end
+        elseif isa(ex, Expr)
+            if ex.head == :ref
+                A = ParallelStencil.ParallelKernel.strip_parent(ex.args[1])
+                if (A ∈ inplacevars) && (A ∈ written)
+                    @IncoherentArgumentError("incoherent arguments memopt in @parallel[_indices] <kernel>: the in-place array $A must not be read after it has been written in the kernel (obtained: $ex); all reads of an in-place array must see the values from before the kernel launch. If the new value is needed again, store it in a local variable (e.g. `$(A)_new = ...; $A[...] = $(A)_new`) and use the variable.")
+                end
+            end
+            foreach(visit, ex.args)
+        end
+    end
+    visit(body)
+end
+
+# Hide the writes to in-place arrays from the register substitution, which would otherwise replace the written array element (left-hand side) with a register.
+function protect_inplace_writes(body::Expr, inplacevars::Tuple)
+    if isempty(inplacevars) return body end
+    return postwalk(body) do ex
+        if is_array_element_assignment(ex) && @capture(ex, (A_[indices_expr__] = rhs_) | (A_[indices_expr__] .= rhs_)) && ParallelStencil.ParallelKernel.strip_parent(A) ∈ inplacevars
+            return Expr(:call, INPLACE_WRITE_MARKER, QuoteNode(ex.head), A, rhs, indices_expr...)
+        end
+        return ex
+    end
+end
+
+function restore_inplace_writes(body::Expr)
+    return postwalk(body) do ex
+        if isa(ex, Expr) && ex.head == :call && !isempty(ex.args) && ex.args[1] === INPLACE_WRITE_MARKER
+            head, A, rhs, indices_expr = ex.args[2].value, ex.args[3], ex.args[4], ex.args[5:end]
+            return Expr(head, :($A[$(indices_expr...)]), rhs)
+        end
+        return ex
+    end
+end
+
+# Safety net: after the register substitution, no read of an (optimized) in-place array may be left to global memory.
+function check_inplace_reads_cached(body::Expr, inplace_optvars::Tuple, indices::NTuple{N,<:Union{Symbol,Expr}} where N)
+    if isempty(inplace_optvars) return end
+    postwalk(body) do ex
+        if is_stencil_access(ex, indices...)
+            @capture(ex, A_[indices_expr__]) || @ModuleInternalError("a stencil access could not be pattern matched.")
+            if ParallelStencil.ParallelKernel.strip_parent(A) ∈ inplace_optvars
+                @ModuleInternalError("memopt: the read $ex of the in-place array $(ParallelStencil.ParallelKernel.strip_parent(A)) could not be served from on-chip memory.")
+            end
+        end
+        return ex
+    end
+end
+
 
 function eval_offsets(caller::Module, body::Expr, indices::NTuple{N,<:Union{Symbol,Expr}} where N, int_type::Type{<:Integer})
     return postwalk(body) do ex

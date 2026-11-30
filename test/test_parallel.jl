@@ -1899,6 +1899,55 @@ eval(:(
                         return
                     end))
                 end;
+                @testset "declaration (inplace)" begin
+                    @static if $package in [$PKG_CUDA, $PKG_AMDGPU]
+                        @testset "valid declarations: in-place arrays are read from on-chip memory only" begin
+                            expr = parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T),
+                            :(function diffusion_inplace!(T, dt)
+                                T[ix,iy,iz] = T[ix,iy,iz] + dt*(T[ix-1,iy,iz] + T[ix+1,iy,iz] + T[ix,iy-1,iz] + T[ix,iy+1,iz] + T[ix,iy,iz-1] + T[ix,iy,iz+1] - 6*T[ix,iy,iz])
+                                return
+                            end))
+                            s = prettystring(expr)
+                            @test occursin("T[ix, iy, iz] = ", s)
+                            @test !occursin("T[ix - 1, iy, iz]", s) && !occursin("T[ix + 1, iy, iz]", s) && !occursin("T[ix, iy - 1, iz]", s) && !occursin("T[ix, iy + 1, iz]", s)
+                            @test !occursin(string(ParallelStencil.INPLACE_WRITE_MARKER), s)
+                            expr = parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=(U, dU)),
+                            :(function lsrk_stage!(U, dU, a, b, dt)
+                                dU_new       = a*dU[ix,iy,iz] + dt*(U[ix-1,iy,iz] - 2*U[ix,iy,iz] + U[ix+1,iy,iz])
+                                dU[ix,iy,iz] = dU_new
+                                U[ix,iy,iz]  = U[ix,iy,iz] + b*dU_new
+                                return
+                            end))
+                            s = prettystring(expr)
+                            @test occursin("dU[ix, iy, iz] = dU_new", s)
+                            @test occursin("U[ix, iy, iz] = ", s)
+                            @test !occursin("U[ix - 1, iy, iz]", s) && !occursin("U[ix + 1, iy, iz]", s)
+                            expr = parallel(LineNumberNode(@__LINE__, Symbol(@__FILE__)), @__MODULE__, :(memopt=true), :(inplace=T),
+                            :(function diffusion_inplace_fd!(T, dt)
+                                @inn(T) = @inn(T) + dt*(@d2_xi(T) + @d2_yi(T) + @d2_zi(T))
+                                return
+                            end))
+                            s = prettystring(expr)
+                            @test occursin("T[$ix_s + 1, $iy_s + 1, $iz_s + 1] = ", s)
+                            @test !occursin("T[$ix_s + 2, $iy_s + 1, $iz_s + 1]", s) && !occursin("T[$ix_s, $iy_s + 1, $iz_s + 1]", s)
+                        end;
+                        @testset "invalid declarations" begin
+                            @test_throws KeywordArgumentError   parallel_indices(:((ix, iy, iz)), :(inplace=T),                                      :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; return end))
+                            @test_throws KeywordArgumentError   parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=(T,T)),                 :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; return end))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy)), :(ndims=2), :(memopt=true), :(loopdim=2), :(inplace=T), :(function f!(T) T[ix,iy] = T[ix+1,iy]; return end))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(optvars=T), :(inplace=T),    :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; return end))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T), :(optranges_length=(T=2,)), :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; return end))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T), :(optranges=(T=(-1:1,0:0,0:0),)), :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; return end))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T),                  :(function f!(T) T[ix,iy,iz] += T[ix+1,iy,iz]; return end))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T),                  :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; T[ix+1,iy,iz] = 0.0; return end))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T),                  :(function f!(T, B) B[ix,iy,iz] = T[ix+1,iy,iz]; return end))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T),                  :(function f!(T) T[ix,iy,iz] = T[1,iy,iz]; return end))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=(U,dU)),             :(function f!(U, dU, a, b) dU[ix,iy,iz] = a*dU[ix,iy,iz] + U[ix+1,iy,iz]; U[ix,iy,iz] = U[ix,iy,iz] + b*dU[ix,iy,iz]; return end))
+                        end;
+                    else
+                        @test_throws KeywordArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T), :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; return end))
+                    end
+                end;
             end;
             @reset_parallel_stencil()
         end;

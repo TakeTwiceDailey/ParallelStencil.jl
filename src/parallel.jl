@@ -7,7 +7,7 @@ import .ParallelKernel: get_name, get_body, set_body!, add_return, remove_return
 const PARALLEL_DOC = """
     @parallel kernel
     @parallel inbounds=... memopt=... ndims=... kernel
-    @parallel inbounds=... memopt=true optvars=... loopdim=... loopsize=... optranges=... optimize_halo_read=... useprivate=... useshmemhalos=... kernel
+    @parallel inbounds=... memopt=true optvars=... loopdim=... loopsize=... optranges=... optimize_halo_read=... useprivate=... useshmemhalos=... inplace=... kernel
 
 Declare the `kernel` parallel and containing stencil computations be performed with one of the submodules `ParallelStencil.FiniteDifferences{1D|2D|3D}` (or with a compatible custom module or set of macros).
 
@@ -27,6 +27,7 @@ Declare the `kernel` parallel and containing stencil computations be performed w
     - `optimize_halo_read::Bool`: whether halo reads are optimized together with the selected memory-optimization ranges.
     - `useprivate::Bool=false`: whether to cache read-only loads that are not covered by register queues or shared memory in private memory (registers, spilled to local memory by the backend compiler when the register file is exhausted). One private variable is allocated per distinct read-only array and offset, bounds-checked and re-loaded every iteration of the memory-optimized loop.
     - `useshmemhalos`: per-optimized-array shared-memory halo usage for 3-D memory-optimized declarations.
+    - `inplace::Symbol | Tuple{Vararg{Symbol}}=()`: the array or arrays that the kernel updates in place, i.e. that are both read with a stencil and written (e.g. `T[ix,iy,iz] = T[ix,iy,iz] + dt*(...)`), enabling low-storage time integration without a second copy of the array. Each in-place array must be written at exactly one location relative to the parallel indices and must not be read after it has been written within the kernel (store the new value in a local variable if it is needed again); all reads of an in-place array therefore see the values from before the kernel launch, giving the same result as writing to a separate output array. In-place arrays are always memory-optimized (they must not be listed in `optvars`, nor in `optranges`, `optranges_length`, `optranges_drop_front` or `optranges_drop_by_access_count`). Requires `memopt=true` and three parallel indices (`loopdim=3`); currently supported for CUDA and AMDGPU.
 
 !!! note "Memory optimization"
     Two-dimensional memory-optimized declarations use register-only caching in the second dimension. Shared-memory caching belongs only to the 3-D memory-optimized declaration surface, where `loopdim=3` and `useshmemhalos` may be used.
@@ -87,7 +88,7 @@ macro parallel(args...) check_initialized(__module__); checkargs_parallel(args..
 const PARALLEL_INDICES_DOC = """
     @parallel_indices indices kernel
     @parallel_indices indices inbounds=... memopt=... ndims=... kernel
-    @parallel_indices indices inbounds=... memopt=true optvars=... loopdim=... loopsize=... optranges=... optimize_halo_read=... useprivate=... useshmemhalos=... kernel
+    @parallel_indices indices inbounds=... memopt=true optvars=... loopdim=... loopsize=... optranges=... optimize_halo_read=... useprivate=... useshmemhalos=... inplace=... kernel
 
 Declare the `kernel` parallel and generate the given parallel `indices` inside the `kernel` using the package for parallelization selected with [`@init_parallel_stencil`](@ref).
 
@@ -107,6 +108,7 @@ Declare the `kernel` parallel and generate the given parallel `indices` inside t
     - `optimize_halo_read::Bool`: whether halo reads are optimized together with the selected memory-optimization ranges.
     - `useprivate::Bool=false`: whether to cache read-only loads that are not covered by register queues or shared memory in private memory (registers, spilled to local memory by the backend compiler when the register file is exhausted). One private variable is allocated per distinct read-only array and offset, bounds-checked and re-loaded every iteration of the memory-optimized loop.
     - `useshmemhalos`: per-optimized-array shared-memory halo usage for 3-D memory-optimized declarations.
+    - `inplace::Symbol | Tuple{Vararg{Symbol}}=()`: the array or arrays that the kernel updates in place, i.e. that are both read with a stencil and written (e.g. `T[ix,iy,iz] = T[ix,iy,iz] + dt*(...)`), enabling low-storage time integration without a second copy of the array. Each in-place array must be written at exactly one location relative to the parallel indices and must not be read after it has been written within the kernel (store the new value in a local variable if it is needed again); all reads of an in-place array therefore see the values from before the kernel launch, giving the same result as writing to a separate output array. In-place arrays are always memory-optimized (they must not be listed in `optvars`, nor in `optranges`, `optranges_length`, `optranges_drop_front` or `optranges_drop_by_access_count`). Requires `memopt=true` and three parallel indices (`loopdim=3`); currently supported for CUDA and AMDGPU.
 
 !!! note "Memory optimization"
     Two-index memory-optimized declarations use register-only caching in the second dimension. Shared-memory caching belongs only to the 3-D memory-optimized declaration surface, where `loopdim=3` and `useshmemhalos` may be used.
@@ -178,6 +180,32 @@ function check_memopt_supported(memopt::Bool, package::Symbol, context::String)
     end
 end
 
+function check_inplace_declaration_args(kwargs::NamedTuple, memopt::Bool, package::Symbol, context::String; double_buffer_fields=())
+    if !haskey(kwargs, :inplace) return end
+    inplacevars = extract_inplacevars(kwargs.inplace)
+    if isempty(inplacevars) return end
+    if !memopt
+        @KeywordArgumentError("$context: keyword argument `inplace` requires `memopt=true` (in-place updates rely on the on-chip caching of the memory-optimized execution path).")
+    end
+    if package ∉ INPLACE_SUPPORTED_PACKAGES
+        @KeywordArgumentError("$context: keyword argument `inplace` is currently only supported for the packages $(join(INPLACE_SUPPORTED_PACKAGES, ", ")) (obtained: $package).")
+    end
+    for A in inplacevars
+        if dotted_expr_to_symbol(A) ∈ double_buffer_fields
+            @IncoherentArgumentError("incoherent arguments in $context: the double-buffered (`2B`) field $A cannot be updated in place; either use a non-double-buffered field type for it or remove it from `inplace`.")
+        end
+    end
+end
+
+function extract_inplacevars(inplace)
+    if isnothing(inplace) return () end
+    if (!isa(inplace, Symbol) && !(isa(inplace, Expr) && isa(inplace.head, Symbol))) @KeywordArgumentError("keyword argument 'inplace' must be a tuple of arrays or a single array (e.g. (T, V) or T).") end
+    inplacevars = Tuple(extract_tuple(inplace))
+    inplacevars = Tuple(A for A in inplacevars if !(isa(A, Symbol) && A === Symbol("")))
+    if length(unique(inplacevars)) != length(inplacevars) @KeywordArgumentError("keyword argument 'inplace' contains duplicate arrays (obtained: $inplace).") end
+    return inplacevars
+end
+
 function check_memopt_declaration_args(indices::Union{Symbol,Expr}, loopdim::Integer, useshmemhalos, context::String)
     nb_parallel_indices = isa(indices, Expr) ? length(indices.args) : 1
     if nb_parallel_indices == 2
@@ -204,7 +232,7 @@ parallel_async(source::LineNumberNode, caller::Module, args::Union{Symbol,Expr}.
 function parallel(source::LineNumberNode, caller::Module, args::Union{Symbol,Expr}...; package::Symbol=get_package(caller), async::Bool=false)
     if is_kernel(args[end])
         posargs, kwargs_expr, kernelarg = split_parallel_args(args, is_call=false)
-        kwargs = extract_kwargs(caller, kwargs_expr, (:ndims, :N, :inbounds, :padding, :memopt, :double_buffering_opt, :use_old, :optvars, :loopdim, :loopsize, :optranges, :optranges_length, :optranges_drop_front, :optranges_drop_by_access_count, :useshmemhalos, :optimize_halo_read, :useprivate, :metadata_module, :metadata_function), "@parallel <kernel>"; eval_args=(:ndims, :inbounds, :padding, :memopt, :double_buffering_opt, :loopdim, :optranges, :optranges_length, :optranges_drop_front, :optranges_drop_by_access_count, :useshmemhalos, :optimize_halo_read, :useprivate, :metadata_module))
+        kwargs = extract_kwargs(caller, kwargs_expr, (:ndims, :N, :inbounds, :padding, :memopt, :double_buffering_opt, :use_old, :optvars, :loopdim, :loopsize, :optranges, :optranges_length, :optranges_drop_front, :optranges_drop_by_access_count, :useshmemhalos, :optimize_halo_read, :useprivate, :inplace, :metadata_module, :metadata_function), "@parallel <kernel>"; eval_args=(:ndims, :inbounds, :padding, :memopt, :double_buffering_opt, :loopdim, :optranges, :optranges_length, :optranges_drop_front, :optranges_drop_by_access_count, :useshmemhalos, :optimize_halo_read, :useprivate, :metadata_module))
         memopt = haskey(kwargs, :memopt) ? kwargs.memopt : get_memopt(caller)
         check_memopt_supported(memopt, package, "@parallel <kernel>")
         ndims = haskey(kwargs, :ndims) ? kwargs.ndims : get_ndims(caller)
@@ -381,9 +409,10 @@ function parallel_indices(source::LineNumberNode, caller::Module, args::Union{Sy
     is_parallel_kernel = false
     numbertype = get_numbertype(caller)
     posargs, kwargs_expr, kernelarg = split_parallel_args(args, is_call=false)
-    kwargs = extract_kwargs(caller, kwargs_expr, (:ndims, :N, :inbounds, :padding, :memopt, :double_buffering_opt, :optvars, :loopdim, :loopsize, :optranges, :optranges_length, :optranges_drop_front, :optranges_drop_by_access_count, :useshmemhalos, :optimize_halo_read, :useprivate, :metadata_module, :metadata_function), "@parallel_indices"; eval_args=(:ndims, :inbounds, :padding, :memopt, :double_buffering_opt, :loopdim, :optranges, :optranges_length, :optranges_drop_front, :optranges_drop_by_access_count, :useshmemhalos, :optimize_halo_read, :useprivate, :metadata_module))
+    kwargs = extract_kwargs(caller, kwargs_expr, (:ndims, :N, :inbounds, :padding, :memopt, :double_buffering_opt, :optvars, :loopdim, :loopsize, :optranges, :optranges_length, :optranges_drop_front, :optranges_drop_by_access_count, :useshmemhalos, :optimize_halo_read, :useprivate, :inplace, :metadata_module, :metadata_function), "@parallel_indices"; eval_args=(:ndims, :inbounds, :padding, :memopt, :double_buffering_opt, :loopdim, :optranges, :optranges_length, :optranges_drop_front, :optranges_drop_by_access_count, :useshmemhalos, :optimize_halo_read, :useprivate, :metadata_module))
     memopt = haskey(kwargs, :memopt) ? kwargs.memopt : get_memopt(caller)
     check_memopt_supported(memopt, package, "@parallel_indices")
+    check_inplace_declaration_args(kwargs, memopt, package, "@parallel_indices <kernel>")
     indices_expr = posargs[1]
     ndims = haskey(kwargs, :ndims) ? kwargs.ndims : get_ndims(caller)
     if typeof(ndims) <: Tuple
@@ -468,7 +497,7 @@ function parallel_indices_splatarg(caller::Module, package::Symbol, ndims::Integ
     return :(@parallel_indices $indices_expr $(kwargs_expr...) $kernel)  #TODO: the package and numbertype will have to be passed here further once supported as kwargs (currently removed from signature: package::Symbol, numbertype::DataType, )
 end
 
-function parallel_indices_memopt(metadata_module::Module, metadata_function::Expr, is_parallel_kernel::Bool, caller::Module, package::Symbol, indices::Union{Symbol,Expr}, kernel::Expr; ndims::Integer=get_ndims(caller), inbounds::Bool=get_inbounds(caller), padding::Bool=get_padding(caller), memopt::Bool=get_memopt(caller), optvars::Union{Expr,Symbol}=Symbol(""), loopdim::Integer=determine_loopdim(indices), loopsize::Integer=compute_loopsize(package), optranges::Union{Nothing, NamedTuple{t, <:NTuple{N,NTuple{3,UnitRange}} where N} where t}=nothing, optranges_length::Union{Nothing, NamedTuple{t, <:Any} where t}=nothing, optranges_drop_front::Union{Nothing, NamedTuple{t, <:Any} where t}=nothing, optranges_drop_by_access_count::Union{Nothing, NamedTuple{t, <:Any} where t}=nothing, useshmemhalos::Union{Nothing, NamedTuple{t, <:NTuple{N,Bool} where N} where t}=nothing, optimize_halo_read::Bool=true, useprivate::Bool=false)
+function parallel_indices_memopt(metadata_module::Module, metadata_function::Expr, is_parallel_kernel::Bool, caller::Module, package::Symbol, indices::Union{Symbol,Expr}, kernel::Expr; ndims::Integer=get_ndims(caller), inbounds::Bool=get_inbounds(caller), padding::Bool=get_padding(caller), memopt::Bool=get_memopt(caller), optvars::Union{Expr,Symbol}=Symbol(""), loopdim::Integer=determine_loopdim(indices), loopsize::Integer=compute_loopsize(package), optranges::Union{Nothing, NamedTuple{t, <:NTuple{N,NTuple{3,UnitRange}} where N} where t}=nothing, optranges_length::Union{Nothing, NamedTuple{t, <:Any} where t}=nothing, optranges_drop_front::Union{Nothing, NamedTuple{t, <:Any} where t}=nothing, optranges_drop_by_access_count::Union{Nothing, NamedTuple{t, <:Any} where t}=nothing, useshmemhalos::Union{Nothing, NamedTuple{t, <:NTuple{N,Bool} where N} where t}=nothing, optimize_halo_read::Bool=true, useprivate::Bool=false, inplace::Union{Nothing,Expr,Symbol}=nothing)
     if (!memopt) @ModuleInternalError("parallel_indices_memopt: called with `memopt=false` which should never happen.") end
     if (!isa(indices,Symbol) && !isa(indices.head,Symbol)) @ArgumentError("@parallel_indices: argument 'indices' must be a tuple of indices, a single index or a variable followed by the splat operator representing a tuple of indices (e.g. (ix, iy, iz) or (ix, iy) or ix or I...).") end
     if (!isa(optvars,Symbol) && !isa(optvars.head,Symbol)) @KeywordArgumentError("@parallel_indices: keyword argument 'optvars' must be a tuple of optvars or a single optvar (e.g. (A, B, C) or A ).") end
@@ -486,7 +515,7 @@ function parallel_indices_memopt(metadata_module::Module, metadata_function::Exp
     end
     body = get_body(kernel)
     body = remove_return(body)
-    body = add_memopt(metadata_module, is_parallel_kernel, caller, package, body, indices, optvars, loopdim, loopsize, optranges, optranges_length, optranges_drop_front, optranges_drop_by_access_count, useshmemhalos, optimize_halo_read, useprivate)
+    body = add_memopt(metadata_module, is_parallel_kernel, caller, package, body, indices, optvars, loopdim, loopsize, optranges, optranges_length, optranges_drop_front, optranges_drop_by_access_count, useshmemhalos, optimize_halo_read, useprivate; inplacevars=extract_inplacevars(inplace))
     body = add_return(body, package)
     set_body!(kernel, body)
     indices = extract_tuple(indices)
@@ -503,6 +532,7 @@ function parallel_kernel(metadata_module::Module, metadata_function::Expr, calle
     double_buffering_opt = haskey(kwargs, :double_buffering_opt) ? kwargs.double_buffering_opt : get_double_buffering_opt(caller)
     kernelargs_for_db = splitarg.(extract_kernel_args(kernel)[1])
     double_buffer_args = compute_double_buffer_args(kernelargs_for_db)
+    check_inplace_declaration_args(kwargs, memopt, package, "@parallel <kernel>"; double_buffer_fields=Tuple(kernelargs_for_db[i][1] for i in double_buffer_args))
     if !haskey(kwargs, :metadata_module)
         if memopt
             store_metadata(metadata_module, caller, ndims; double_buffer_args=double_buffer_args, double_buffering_opt=double_buffering_opt)
@@ -641,8 +671,8 @@ end
 
 ## FUNCTIONS FOR APPLYING OPTIMISATIONS
 
-function add_memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Module, package::Symbol, body::Expr, indices::Union{Symbol,Expr}, optvars::Union{Expr,Symbol}, loopdim::Integer, loopsize::Integer, optranges::Union{Nothing, NamedTuple{t, <:NTuple{N,NTuple{3,UnitRange}} where N} where t}, optranges_length::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_front::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_by_access_count::Union{Nothing, NamedTuple{t, <:Any} where t}, useshmemhalos::Union{Nothing, NamedTuple{t, <:NTuple{N,Bool} where N} where t}, optimize_halo_read::Bool, useprivate::Bool)
-    memopt(metadata_module, is_parallel_kernel, caller, indices, optvars, loopdim, loopsize, optranges, optranges_length, optranges_drop_front, optranges_drop_by_access_count, useshmemhalos, optimize_halo_read, useprivate, body; package=package)
+function add_memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Module, package::Symbol, body::Expr, indices::Union{Symbol,Expr}, optvars::Union{Expr,Symbol}, loopdim::Integer, loopsize::Integer, optranges::Union{Nothing, NamedTuple{t, <:NTuple{N,NTuple{3,UnitRange}} where N} where t}, optranges_length::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_front::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_by_access_count::Union{Nothing, NamedTuple{t, <:Any} where t}, useshmemhalos::Union{Nothing, NamedTuple{t, <:NTuple{N,Bool} where N} where t}, optimize_halo_read::Bool, useprivate::Bool; inplacevars::Tuple=())
+    memopt(metadata_module, is_parallel_kernel, caller, indices, optvars, loopdim, loopsize, optranges, optranges_length, optranges_drop_front, optranges_drop_by_access_count, useshmemhalos, optimize_halo_read, useprivate, body; package=package, inplacevars=inplacevars)
 end
 
 

@@ -41,6 +41,8 @@ const OPTRANGES_DROP_BY_ACCESS_COUNT_DEFAULT = false
 const OPTRANGES_LENGTH_DEFAULT_NEW  = 2
 const OPTRANGES_LENGTH_DEFAULT_OLD  = Inf
 const FULLRANGE_THRESHOLD            = 1
+const INPLACE_SUPPORTED_PACKAGES     = (PKG_CUDA, PKG_AMDGPU)
+const INPLACE_WRITE_MARKER           = gensym_world("__inplace_write__", @__MODULE__) # NOTE: used to temporarily hide writes to in-place arrays from the register substitution of memopt (see protect_inplace_writes).
 const NOEXPR                         = :(begin end)
 const MOD_METADATA_PS                = gensym_world("__metadata_PS__", @__MODULE__) # # TODO: name mangling should be used here later, or if there is any sense to leave it like that then at check whether it's available must be done before creating it
 
