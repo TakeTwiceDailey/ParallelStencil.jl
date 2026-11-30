@@ -54,7 +54,7 @@ end
 #TODO: add input check and errors
 # TODO: create a run time check for requirement: 
 # In order to be able to read the data into shared memory in only two statements, the number of threads must be at least half of the size of the shared memory block plus halo; thus, the total number of threads in each dimension must equal the range length, as else there would be smaller thread blocks at the boundaries (threads overlapping the range are sent home). These smaller blocks would be likely not to match the criteria for a correct reading of the data to shared memory. In summary the following requirements must be matched: @gridDim().x*@blockDim().x - $rangelength_x == 0; @gridDim().y*@blockDim().y - $rangelength_y > 0
-function memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Module, indices::Union{Symbol,Expr}, optvars::Union{Expr,Symbol}, loopdim::Integer, loopsize::Integer, optranges::Union{Nothing, NamedTuple{t, <:NTuple{N,NTuple{3,UnitRange}} where N} where t}, optranges_length::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_front::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_by_access_count::Union{Nothing, NamedTuple{t, <:Any} where t}, use_shmemhalos::Union{Nothing, NamedTuple{t, <:NTuple{N,Bool} where N} where t}, optimize_halo_read::Bool, useprivate::Bool, body::Expr; package::Symbol=get_package(caller), inplacevars::Tuple=())
+function memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Module, indices::Union{Symbol,Expr}, optvars::Union{Expr,Symbol}, loopdim::Integer, loopsize::Integer, optranges::Union{Nothing, NamedTuple{t, <:NTuple{N,NTuple{3,UnitRange}} where N} where t}, optranges_length::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_front::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_by_access_count::Union{Nothing, NamedTuple{t, <:Any} where t}, use_shmemhalos::Union{Nothing, NamedTuple{t, <:NTuple{N,Bool} where N} where t}, optimize_halo_read::Bool, useprivate::Bool, body::Expr; package::Symbol=get_package(caller), inplacevars::Tuple=(), inplace_argspecs::Dict=Dict(), inplace_info::Union{Nothing,Dict}=nothing)
     optvars        = Tuple(extract_tuple(optvars)) #TODO: make this function actually return directly a tuple rather than an array
     use_optvars    = (optvars != ())
     indices        = Tuple(extract_tuple(indices))
@@ -115,6 +115,8 @@ function memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Modul
         optranges[A] = (typemin(int_type):typemax(int_type), typemin(int_type):typemax(int_type), typemin(int_type):typemax(int_type)) # NOTE: every read of an in-place array must be served from the register queues or shared memory (which hold the values from before any write); reads left to global memory could observe values already overwritten by this kernel.
     end
     regqueue_heads, regqueue_tails, offset_mins, offset_maxs, nb_regs_heads, nb_regs_tails = define_regqueues(offsets, optranges, optvars, indices, int_type, loopdim)
+    inplace_meta = define_inplace_meta(inplace_optvars, inplace_write_offsets, offset_mins, offset_maxs, inplace_argspecs)
+    if !isnothing(inplace_info) inplace_info[:deferred_optvars] = inplace_meta.deferred_optvars end
     body = protect_inplace_writes(body, inplacevars)
 
     if loopdim == 2
@@ -632,8 +634,8 @@ $(( # NOTE: the if statement is not needed here as we only deal with registers
     else
         @ArgumentError("memopt: only loopdim=3 is currently supported.")
     end
-    body = restore_inplace_writes(body)
-    store_metadata(metadata_module, is_parallel_kernel, caller, offset_mins, offset_maxs, offsets, optvars, shmem_optvars, use_any_shmem, loopdim, loopsize, optranges, use_shmemhalos, useprivate, optranges_length_resolved, optranges_drop_front_resolved, optranges_drop_by_count_resolved, explicit_length_syms, explicit_drop_front_syms, explicit_drop_by_count_syms)
+    body = restore_inplace_writes(body, inplace_meta, i, loopsize)
+    store_metadata(metadata_module, is_parallel_kernel, caller, offset_mins, offset_maxs, offsets, optvars, shmem_optvars, use_any_shmem, loopdim, loopsize, optranges, use_shmemhalos, useprivate, optranges_length_resolved, optranges_drop_front_resolved, optranges_drop_by_count_resolved, explicit_length_syms, explicit_drop_front_syms, explicit_drop_by_count_syms; inplace_meta=inplace_meta)
     # @show QuoteNode(ParallelKernel.simplify_varnames!(ParallelKernel.remove_linenumbernodes!(deepcopy(body))))
     return body
 end
@@ -753,14 +755,51 @@ function protect_inplace_writes(body::Expr, inplacevars::Tuple)
     end
 end
 
-function restore_inplace_writes(body::Expr)
+# Restore the writes to in-place arrays. Writes to deferred in-place arrays become conditional: points read by other thread blocks (edge points) are written to the side buffer instead (committed after the kernel; see src/inplace.jl).
+function restore_inplace_writes(body::Expr, inplace_meta::NamedTuple, i::Symbol, loopsize::Integer)
     return postwalk(body) do ex
         if isa(ex, Expr) && ex.head == :call && !isempty(ex.args) && ex.args[1] === INPLACE_WRITE_MARKER
             head, A, rhs, indices_expr = ex.args[2].value, ex.args[3], ex.args[4], ex.args[5:end]
-            return Expr(head, :($A[$(indices_expr...)]), rhs)
+            k = findfirst(==(ParallelStencil.ParallelKernel.strip_parent(A)), inplace_meta.deferred_optvars)
+            if isnothing(k)
+                return Expr(head, :($A[$(indices_expr...)]), rhs)
+            else
+                v, j     = gensym_world("inplace_value", @__MODULE__), gensym_world("inplace_bufindex", @__MODULE__)
+                e        = inplace_meta.edges[k]
+                buf      = :($INPLACE_BUFFERS_VARNAME[$k])
+                bufwrite = (inplace_meta.layout === :compact) ? :($buf[$j] = $v) : :($buf[$(indices_expr...)] = $v)
+                return quote
+                    $v = $rhs
+                    $j = ParallelStencil.inplace_buffer_index(ParallelStencil.@threadIdx().x, ParallelStencil.@threadIdx().y, $i, ParallelStencil.@blockDim().x, ParallelStencil.@blockDim().y, $loopsize, ParallelStencil.@blockIdx().x, ParallelStencil.@blockIdx().y, ParallelStencil.@blockIdx().z, ParallelStencil.@gridDim().x, ParallelStencil.@gridDim().y, $e)
+                    if $j == 0
+                        $(Expr(head, :($A[$(indices_expr...)]), v))
+                    else
+                        $bufwrite
+                    end
+                end
+            end
         end
         return ex
     end
+end
+
+# Metadata of the in-place arrays that are cached on-chip (`inplace_optvars`); the writes of those with deferral enabled (`deferred_optvars`; the default) are deferred at the thread block edges. The edge widths `(xlo, xhi, ylo, yhi, zlo, zhi)` are derived from the hull of the read offsets (including the write location) and the write location (see src/inplace.jl).
+function define_inplace_meta(inplace_optvars::Tuple, inplace_write_offsets::Dict, offset_mins::Dict, offset_maxs::Dict, inplace_argspecs::Dict)
+    layout = Symbol(get(ENV, "PS_INPLACE_BUFFER_LAYOUT", "compact")) # NOTE: internal switch for debugging (`full` uses a side buffer of the size of the array).
+    defer  = get(ENV, "PS_INPLACE_NO_DEFER", "0") != "1"             # NOTE: internal switch for testing (negative control: `1` disables the deferral of the writes at the thread block edges, which makes the in-place update race-prone).
+    if layout ∉ (:compact, :full) @ArgumentError("PS_INPLACE_BUFFER_LAYOUT: invalid value $layout (valid values: compact, full).") end
+    deferred_optvars = defer ? inplace_optvars : ()
+    syms          = Tuple(dotted_expr_to_symbol(A) for A in inplace_optvars)
+    write_offsets = Tuple(Tuple(Int.(inplace_write_offsets[A])) for A in deferred_optvars)
+    edges         = Tuple(begin
+                        w, omin, omax = Int.(inplace_write_offsets[A]), Int.(offset_mins[A]), Int.(offset_maxs[A])
+                        (max(omax[1]-w[1], 0), max(w[1]-omin[1], 0), max(omax[2]-w[2], 0), max(w[2]-omin[2], 0), max(omax[3]-w[3], 0), max(w[3]-omin[3], 0))
+                    end for A in deferred_optvars)
+    argspecs      = Tuple(begin
+                        if !haskey(inplace_argspecs, A) @IncoherentArgumentError("incoherent arguments memopt in @parallel[_indices] <kernel>: the in-place array $A must be a kernel argument or a field of a kernel argument (e.g. `V.x`).") end
+                        inplace_argspecs[A]
+                    end for A in deferred_optvars)
+    return (optvars=syms, deferred_optvars=deferred_optvars, deferred_syms=Tuple(dotted_expr_to_symbol(A) for A in deferred_optvars), write_offsets=write_offsets, edges=edges, argspecs=argspecs, layout=layout)
 end
 
 # Safety net: after the register substitution, no read of an (optimized) in-place array may be left to global memory.
@@ -1449,7 +1488,7 @@ function wrap_loop(index::Symbol, range::UnitRange, block::Expr; unroll=false)
     end
 end
 
-function store_metadata(metadata_module::Module, is_parallel_kernel::Bool, caller::Module, offset_mins::Dict{<:Any, <:Tuple},     offset_maxs::Dict{<:Any, <:Tuple}, offsets::Dict{<:Any, <:Dict}, optvars::Tuple{Vararg{<:Union{Symbol,Expr}}}, shmem_optvars::Tuple{Vararg{<:Union{Symbol,Expr}}}, use_any_shmem::Bool, loopdim::Integer, loopsize::Integer, optranges::Dict{Any, Any}, use_shmemhalos, useprivate::Bool, optranges_length::NamedTuple, optranges_drop_front::NamedTuple, optranges_drop_by_access_count::NamedTuple, explicit_length_syms, explicit_drop_front_syms, explicit_drop_by_count_syms)
+function store_metadata(metadata_module::Module, is_parallel_kernel::Bool, caller::Module, offset_mins::Dict{<:Any, <:Tuple},     offset_maxs::Dict{<:Any, <:Tuple}, offsets::Dict{<:Any, <:Dict}, optvars::Tuple{Vararg{<:Union{Symbol,Expr}}}, shmem_optvars::Tuple{Vararg{<:Union{Symbol,Expr}}}, use_any_shmem::Bool, loopdim::Integer, loopsize::Integer, optranges::Dict{Any, Any}, use_shmemhalos, useprivate::Bool, optranges_length::NamedTuple, optranges_drop_front::NamedTuple, optranges_drop_by_access_count::NamedTuple, explicit_length_syms, explicit_drop_front_syms, explicit_drop_by_count_syms; inplace_meta::NamedTuple=define_inplace_meta((), Dict(), Dict(), Dict(), Dict()))
     memopt            = true
     nonconst_metadata = get_nonconst_metadata(caller)
     stencilranges     = NamedTuple(dotted_expr_to_symbol(A) => begin
@@ -1509,6 +1548,12 @@ function store_metadata(metadata_module::Module, is_parallel_kernel::Bool, calle
             explicit_optranges_length_syms      = $explicit_length_syms_meta
             explicit_optranges_drop_front_syms  = $explicit_drop_front_syms_meta
             explicit_optranges_drop_by_count_syms = $explicit_drop_by_count_syms_meta
+            inplace_optvars          = $(inplace_meta.optvars)
+            inplace_deferred_optvars = $(inplace_meta.deferred_syms)
+            inplace_write_offsets    = $(inplace_meta.write_offsets)
+            inplace_edges            = $(inplace_meta.edges)
+            inplace_argspecs         = $(inplace_meta.argspecs)
+            inplace_layout           = $(QuoteNode(inplace_meta.layout))
         end
     else
         storeexpr = quote
@@ -1538,6 +1583,12 @@ function store_metadata(metadata_module::Module, is_parallel_kernel::Bool, calle
             const explicit_optranges_length_syms      = $explicit_length_syms_meta
             const explicit_optranges_drop_front_syms  = $explicit_drop_front_syms_meta
             const explicit_optranges_drop_by_count_syms = $explicit_drop_by_count_syms_meta
+            const inplace_optvars          = $(inplace_meta.optvars)
+            const inplace_deferred_optvars = $(inplace_meta.deferred_syms)
+            const inplace_write_offsets    = $(inplace_meta.write_offsets)
+            const inplace_edges            = $(inplace_meta.edges)
+            const inplace_argspecs         = $(inplace_meta.argspecs)
+            const inplace_layout           = $(QuoteNode(inplace_meta.layout))
         end
     end
     @eval(metadata_module, $storeexpr)

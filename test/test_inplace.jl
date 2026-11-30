@@ -1,0 +1,144 @@
+using Test
+using ParallelStencil
+import ParallelStencil: inplace_buffer_index, inplace_buffer_length, inplace_nb_edgepoints, inplace_copy_point!, define_inplace_meta
+
+# Unit tests of the backend-independent logic of in-place updates (keyword argument `inplace`; see src/inplace.jl): the side buffer indexing
+# and the deferral of the writes at the thread block edges. The latter is verified by simulating the memory-optimized execution on the CPU
+# with an adversarial (random) execution order of the thread blocks (bricks): every brick reads all values it needs before writing (as the
+# on-chip caching guarantees within a thread block), and the bricks are executed one after the other, such that any value read by a brick
+# that was overwritten by another brick before would be detected.
+
+# Deterministic pseudo-random data and permutations (avoids a dependency on Random).
+pseudo_rand(dims, seed) = reshape([(hash((i, seed)) % 1_000_003) / 1_000_003 for i in 1:prod(dims)], dims)
+pseudo_shuffle(v, seed) = sort(v; by = x -> hash((x, seed)))
+
+# Edge widths as computed for the kernel metadata, from the read offsets (`reads`) and the write location `w`.
+function edges_of(reads, w)
+    omin = Tuple(minimum(o[d] for o in (reads..., w)) for d in 1:3)
+    omax = Tuple(maximum(o[d] for o in (reads..., w)) for d in 1:3)
+    meta = define_inplace_meta((:T,), Dict{Any,Any}(:T => w), Dict{Any,Any}(:T => omin), Dict{Any,Any}(:T => omax), Dict{Any,Any}(:T => (1, :none)))
+    return meta.edges[1]
+end
+
+function check_bijection(bx, by, bz, nbx, nby, nbz, e)
+    n = inplace_buffer_length(bx, by, bz, nbx, nby, nbz, e)
+    seen = falses(n)
+    nb_edge = 0
+    for blkz=1:nbz, blky=1:nby, blkx=1:nbx, tz=1:bz, ty=1:by, tx=1:bx
+        j = inplace_buffer_index(tx, ty, tz, bx, by, bz, blkx, blky, blkz, nbx, nby, e)
+        if j != 0
+            (1 <= j <= n) || return false
+            seen[j] && return false
+            seen[j] = true
+            nb_edge += 1
+        end
+    end
+    return all(seen) && (nb_edge == n)
+end
+
+# Simulation of an in-place kernel `T[P+w] = Σ_o c_o*T[P+o]`, written only where all reads are in bounds (the other points are not written, as e.g. for boundary conditions).
+function simulate_inplace(T0, reads, w, ranges, bdims, layout; seed=1)
+    bx, by, bz = bdims
+    e     = edges_of(reads, w)
+    coefs = [1.0 + 0.1k for k in 1:length(reads)]
+    inbounds(A, p) = all(1 .<= p .<= size(A))
+    newvalue(A, P) = all(inbounds(A, P .+ o) for o in reads) ? sum(c*A[(P .+ o)...] for (c, o) in zip(coefs, reads)) : nothing
+    # Reference: two arrays.
+    Tref = copy(T0)
+    for iz in ranges[3], iy in ranges[2], ix in ranges[1]
+        v = newvalue(T0, (ix, iy, iz))
+        if !isnothing(v) Tref[((ix, iy, iz) .+ w)...] = v end
+    end
+    # In place, with deferral of the writes at the brick edges.
+    T = copy(T0)
+    nbx, nby, nbz = cld(length(ranges[1]), bx), cld(length(ranges[2]), by), cld(length(ranges[3]), bz)
+    buf = (layout === :compact) ? fill(NaN, inplace_buffer_length(bx, by, bz, nbx, nby, nbz, e)) : fill(NaN, size(T))
+    lengths = length.(ranges)
+    for gz in 1:lengths[3], gy in 1:lengths[2], gx in 1:lengths[1]
+        inplace_copy_point!(T, buf, true, ranges, w, e, bdims, (nbx, nby), Val(layout), gx, gy, gz)    # pre-copy
+    end
+    bricks = pseudo_shuffle(vec([(i, j, k) for i in 1:nbx, j in 1:nby, k in 1:nbz]), seed)
+    for (blkx, blky, blkz) in bricks
+        writes = []
+        for tz in 1:bz, ty in 1:by, tx in 1:bx                                                         # all reads of the brick happen before its writes
+            gx, gy, gz = (blkx-1)*bx + tx, (blky-1)*by + ty, (blkz-1)*bz + tz
+            if (gx > lengths[1]) || (gy > lengths[2]) || (gz > lengths[3]) continue end
+            P = (ranges[1][gx], ranges[2][gy], ranges[3][gz])
+            v = newvalue(T, P)
+            if !isnothing(v) push!(writes, (P, v, inplace_buffer_index(tx, ty, tz, bx, by, bz, blkx, blky, blkz, nbx, nby, e))) end
+        end
+        for (P, v, j) in writes
+            if     j == 0                 T[(P .+ w)...] = v
+            elseif layout === :compact   buf[j] = v
+            else                          buf[(P .+ w)...] = v
+            end
+        end
+    end
+    for gz in 1:lengths[3], gy in 1:lengths[2], gx in 1:lengths[1]
+        inplace_copy_point!(T, buf, false, ranges, w, e, bdims, (nbx, nby), Val(layout), gx, gy, gz)   # commit
+    end
+    return T, Tref
+end
+
+# Same, but without deferral (negative control): must fail for stencils that cross the brick edges.
+function simulate_inplace_nodefer(T0, reads, w, ranges, bdims; seed=1)
+    T, Tref = simulate_inplace(T0, reads, w, ranges, bdims, :compact; seed=seed) # NOTE: only used to obtain Tref.
+    bx, by, bz = bdims
+    coefs = [1.0 + 0.1k for k in 1:length(reads)]
+    inbounds(A, p) = all(1 .<= p .<= size(A))
+    newvalue(A, P) = all(inbounds(A, P .+ o) for o in reads) ? sum(c*A[(P .+ o)...] for (c, o) in zip(coefs, reads)) : nothing
+    T = copy(T0)
+    lengths = length.(ranges)
+    nbx, nby, nbz = cld(lengths[1], bx), cld(lengths[2], by), cld(lengths[3], bz)
+    for (blkx, blky, blkz) in pseudo_shuffle(vec([(i, j, k) for i in 1:nbx, j in 1:nby, k in 1:nbz]), seed)
+        writes = []
+        for tz in 1:bz, ty in 1:by, tx in 1:bx
+            gx, gy, gz = (blkx-1)*bx + tx, (blky-1)*by + ty, (blkz-1)*bz + tz
+            if (gx > lengths[1]) || (gy > lengths[2]) || (gz > lengths[3]) continue end
+            P = (ranges[1][gx], ranges[2][gy], ranges[3][gz])
+            v = newvalue(T, P)
+            if !isnothing(v) push!(writes, (P, v)) end
+        end
+        for (P, v) in writes T[(P .+ w)...] = v end
+    end
+    return T, Tref
+end
+
+const STENCILS = [ # (name, read offsets, write location)
+    ("7-point",                      [(0,0,0), (-1,0,0), (1,0,0), (0,-1,0), (0,1,0), (0,0,-1), (0,0,1)],     (0,0,0)),
+    ("27-point",                     vec([(i,j,k) for i in -1:1, j in -1:1, k in -1:1]),                      (0,0,0)),
+    ("@inn-style (write at +1)",     [(1,1,1), (0,1,1), (2,1,1), (1,0,1), (1,2,1), (1,1,0), (1,1,2)],         (1,1,1)),
+    ("asymmetric x-z, y-shift",      vec([(i,2,k) for i in -4:-1, k in -2:3]),                                (0,0,0)),
+    ("one-sided z (upwind)",         [(0,0,-1), (0,0,-2)],                                                     (0,0,0)),
+    ("wide x only",                  [(-3,0,0), (0,0,0), (3,0,0)],                                             (0,0,0)),
+    ("4th order 3-D cross",          vcat([(0,0,0)], [(s*k,0,0) for s in (-1,1) for k in 1:2], [(0,s*k,0) for s in (-1,1) for k in 1:2], [(0,0,s*k) for s in (-1,1) for k in 1:2]), (0,0,0)),
+]
+
+@testset "$(basename(@__FILE__))" verbose=true begin
+    @testset "edge widths" begin
+        @test edges_of(STENCILS[1][2], (0,0,0)) == (1,1,1,1,1,1)
+        @test edges_of(STENCILS[3][2], (1,1,1)) == (1,1,1,1,1,1)
+        @test edges_of([(0,0,-1), (0,0,-2)], (0,0,0)) == (0,0,0,0,0,2)   # only the upper z-edge (the next brick in z reads the 2 top planes)
+        @test edges_of([(-3,0,0), (0,0,0), (3,0,0)], (0,0,0)) == (3,3,0,0,0,0)
+    end
+    @testset "compact buffer index is a bijection onto 1:length" begin
+        for e in ((1,1,1,1,1,1), (0,2,1,0,3,0), (4,0,0,0,2,3), (40,0,0,0,0,0), (5,5,5,5,5,5), (0,0,0,0,0,0)), (bx, by, bz) in ((8,4,5), (4,4,3), (3,2,2), (1,1,1))
+            @test check_bijection(bx, by, bz, 3, 2, 2, e)
+        end
+    end
+    @testset "simulated in-place update equals two-array update ($name, layout=$layout)" for (name, reads, w) in STENCILS, layout in (:compact, :full)
+        for (nx, ny, nz, bdims, ranges_shift) in ((16, 8, 21, (8, 4, 5), 0), (24, 12, 13, (4, 4, 3), 0), (16, 8, 10, (8, 4, 4), 1))
+            T0 = pseudo_rand((nx, ny, nz), nx)
+            ranges = (1+ranges_shift:nx-ranges_shift, 1+ranges_shift:ny-ranges_shift, 1:nz) # NOTE: x-y-range lengths that are not multiples of the thread block size are fine for the logic tested here.
+            for seed in 1:3
+                T, Tref = simulate_inplace(T0, reads, w, ranges, bdims, layout; seed=seed)
+                @test T == Tref
+            end
+        end
+    end
+    @testset "negative control: without deferral the simulation detects the races ($name)" for (name, reads, w) in STENCILS
+        T0 = pseudo_rand((24, 12, 13), 1)
+        detected = any(begin T, Tref = simulate_inplace_nodefer(T0, reads, w, (1:24, 1:12, 1:13), (4, 4, 3); seed=seed); T != Tref end for seed in 1:5)
+        @test detected
+    end
+end

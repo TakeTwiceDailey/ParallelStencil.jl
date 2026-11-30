@@ -27,7 +27,7 @@ Declare the `kernel` parallel and containing stencil computations be performed w
     - `optimize_halo_read::Bool`: whether halo reads are optimized together with the selected memory-optimization ranges.
     - `useprivate::Bool=false`: whether to cache read-only loads that are not covered by register queues or shared memory in private memory (registers, spilled to local memory by the backend compiler when the register file is exhausted). One private variable is allocated per distinct read-only array and offset, bounds-checked and re-loaded every iteration of the memory-optimized loop.
     - `useshmemhalos`: per-optimized-array shared-memory halo usage for 3-D memory-optimized declarations.
-    - `inplace::Symbol | Tuple{Vararg{Symbol}}=()`: the array or arrays that the kernel updates in place, i.e. that are both read with a stencil and written (e.g. `T[ix,iy,iz] = T[ix,iy,iz] + dt*(...)`), enabling low-storage time integration without a second copy of the array. Each in-place array must be written at exactly one location relative to the parallel indices and must not be read after it has been written within the kernel (store the new value in a local variable if it is needed again); all reads of an in-place array therefore see the values from before the kernel launch, giving the same result as writing to a separate output array. In-place arrays are always memory-optimized (they must not be listed in `optvars`, nor in `optranges`, `optranges_length`, `optranges_drop_front` or `optranges_drop_by_access_count`). Requires `memopt=true` and three parallel indices (`loopdim=3`); currently supported for CUDA and AMDGPU.
+    - `inplace::Symbol | Tuple{Vararg{Symbol}}=()`: the array or arrays that the kernel updates in place, i.e. that are both read with a stencil and written (e.g. `T[ix,iy,iz] = T[ix,iy,iz] + dt*(...)`), enabling low-storage time integration without a second copy of the array. Each in-place array must be written at exactly one location relative to the parallel indices and must not be read after it has been written within the kernel (store the new value in a local variable if it is needed again); all reads of an in-place array therefore see the values from before the kernel launch, giving the same result as writing to a separate output array. In-place arrays are always memory-optimized (they must not be listed in `optvars`, nor in `optranges`, `optranges_length`, `optranges_drop_front` or `optranges_drop_by_access_count`). Requires `memopt=true` and three parallel indices (`loopdim=3`); currently supported for CUDA and AMDGPU. The new values of the points that are read by other thread blocks are written to a side buffer and committed after the kernel (the side buffers are cached; release them with `ParallelStencil.free_inplace_buffers!()`). Kernels with in-place arrays cannot be used within `@hide_communication` or differentiated automatically.
 
 !!! note "Memory optimization"
     Two-dimensional memory-optimized declarations use register-only caching in the second dimension. Shared-memory caching belongs only to the 3-D memory-optimized declaration surface, where `loopdim=3` and `useshmemhalos` may be used.
@@ -108,7 +108,7 @@ Declare the `kernel` parallel and generate the given parallel `indices` inside t
     - `optimize_halo_read::Bool`: whether halo reads are optimized together with the selected memory-optimization ranges.
     - `useprivate::Bool=false`: whether to cache read-only loads that are not covered by register queues or shared memory in private memory (registers, spilled to local memory by the backend compiler when the register file is exhausted). One private variable is allocated per distinct read-only array and offset, bounds-checked and re-loaded every iteration of the memory-optimized loop.
     - `useshmemhalos`: per-optimized-array shared-memory halo usage for 3-D memory-optimized declarations.
-    - `inplace::Symbol | Tuple{Vararg{Symbol}}=()`: the array or arrays that the kernel updates in place, i.e. that are both read with a stencil and written (e.g. `T[ix,iy,iz] = T[ix,iy,iz] + dt*(...)`), enabling low-storage time integration without a second copy of the array. Each in-place array must be written at exactly one location relative to the parallel indices and must not be read after it has been written within the kernel (store the new value in a local variable if it is needed again); all reads of an in-place array therefore see the values from before the kernel launch, giving the same result as writing to a separate output array. In-place arrays are always memory-optimized (they must not be listed in `optvars`, nor in `optranges`, `optranges_length`, `optranges_drop_front` or `optranges_drop_by_access_count`). Requires `memopt=true` and three parallel indices (`loopdim=3`); currently supported for CUDA and AMDGPU.
+    - `inplace::Symbol | Tuple{Vararg{Symbol}}=()`: the array or arrays that the kernel updates in place, i.e. that are both read with a stencil and written (e.g. `T[ix,iy,iz] = T[ix,iy,iz] + dt*(...)`), enabling low-storage time integration without a second copy of the array. Each in-place array must be written at exactly one location relative to the parallel indices and must not be read after it has been written within the kernel (store the new value in a local variable if it is needed again); all reads of an in-place array therefore see the values from before the kernel launch, giving the same result as writing to a separate output array. In-place arrays are always memory-optimized (they must not be listed in `optvars`, nor in `optranges`, `optranges_length`, `optranges_drop_front` or `optranges_drop_by_access_count`). Requires `memopt=true` and three parallel indices (`loopdim=3`); currently supported for CUDA and AMDGPU. The new values of the points that are read by other thread blocks are written to a side buffer and committed after the kernel (the side buffers are cached; release them with `ParallelStencil.free_inplace_buffers!()`). Kernels with in-place arrays cannot be used within `@hide_communication` or differentiated automatically.
 
 !!! note "Memory optimization"
     Two-index memory-optimized declarations use register-only caching in the second dimension. Shared-memory caching belongs only to the 3-D memory-optimized declaration surface, where `loopdim=3` and `useshmemhalos` may be used.
@@ -180,7 +180,7 @@ function check_memopt_supported(memopt::Bool, package::Symbol, context::String)
     end
 end
 
-function check_inplace_declaration_args(kwargs::NamedTuple, memopt::Bool, package::Symbol, context::String; double_buffer_fields=())
+function check_inplace_declaration_args(kwargs::NamedTuple, memopt::Bool, package::Symbol, context::String; double_buffer_fields=(), padding::Bool=false)
     if !haskey(kwargs, :inplace) return end
     inplacevars = extract_inplacevars(kwargs.inplace)
     if isempty(inplacevars) return end
@@ -189,6 +189,9 @@ function check_inplace_declaration_args(kwargs::NamedTuple, memopt::Bool, packag
     end
     if package ∉ INPLACE_SUPPORTED_PACKAGES
         @KeywordArgumentError("$context: keyword argument `inplace` is currently only supported for the packages $(join(INPLACE_SUPPORTED_PACKAGES, ", ")) (obtained: $package).")
+    end
+    if padding
+        @KeywordArgumentError("$context: keyword argument `inplace` is currently not supported together with `padding=true`.")
     end
     for A in inplacevars
         if dotted_expr_to_symbol(A) ∈ double_buffer_fields
@@ -204,6 +207,23 @@ function extract_inplacevars(inplace)
     inplacevars = Tuple(A for A in inplacevars if !(isa(A, Symbol) && A === Symbol("")))
     if length(unique(inplacevars)) != length(inplacevars) @KeywordArgumentError("keyword argument 'inplace' contains duplicate arrays (obtained: $inplace).") end
     return inplacevars
+end
+
+# Position of each in-place array among the kernel arguments: (position, :none) for a kernel argument or (position, field) for a field of a kernel argument (e.g. `V.x`). Arrays that are not found are left out (an error is raised later if their writes need to be deferred).
+function compute_inplace_argspecs(kernel::Expr, inplacevars::Tuple)
+    argspecs = Dict{Any, Tuple{Int,Symbol}}()
+    if isempty(inplacevars) return argspecs end
+    argnames = [splitarg(arg)[1] for arg in extract_kernel_args(kernel)[1]]
+    for A in inplacevars
+        if isa(A, Symbol)
+            pos = findfirst(==(A), argnames)
+            if !isnothing(pos) argspecs[A] = (pos, :none) end
+        elseif @capture(A, obj_.field_) && isa(obj, Symbol) && isa(field, Symbol)
+            pos = findfirst(==(obj), argnames)
+            if !isnothing(pos) argspecs[A] = (pos, field) end
+        end
+    end
+    return argspecs
 end
 
 function check_memopt_declaration_args(indices::Union{Symbol,Expr}, loopdim::Integer, useshmemhalos, context::String)
@@ -272,6 +292,7 @@ function parallel(source::LineNumberNode, caller::Module, args::Union{Symbol,Exp
             ad_call = ParallelKernel.parallel_call_ad(caller, kernelarg, backend_kwargs_expr, async, package, posargs, kwargs)
             quote
                 local $md_var = $metadata_call
+                ParallelStencil.check_no_inplace_ad($md_var)
                 if isdefined($md_var, :double_buffer_args) && !isempty($md_var.double_buffer_args)
                     @ArgumentError("automatic differentiation (∇) is not yet supported in combination with double buffering (the kernel was transformed with the double buffering rewrite pass).")
                 end
@@ -412,7 +433,7 @@ function parallel_indices(source::LineNumberNode, caller::Module, args::Union{Sy
     kwargs = extract_kwargs(caller, kwargs_expr, (:ndims, :N, :inbounds, :padding, :memopt, :double_buffering_opt, :optvars, :loopdim, :loopsize, :optranges, :optranges_length, :optranges_drop_front, :optranges_drop_by_access_count, :useshmemhalos, :optimize_halo_read, :useprivate, :inplace, :metadata_module, :metadata_function), "@parallel_indices"; eval_args=(:ndims, :inbounds, :padding, :memopt, :double_buffering_opt, :loopdim, :optranges, :optranges_length, :optranges_drop_front, :optranges_drop_by_access_count, :useshmemhalos, :optimize_halo_read, :useprivate, :metadata_module))
     memopt = haskey(kwargs, :memopt) ? kwargs.memopt : get_memopt(caller)
     check_memopt_supported(memopt, package, "@parallel_indices")
-    check_inplace_declaration_args(kwargs, memopt, package, "@parallel_indices <kernel>")
+    check_inplace_declaration_args(kwargs, memopt, package, "@parallel_indices <kernel>"; padding=(haskey(kwargs, :padding) ? kwargs.padding : get_padding(caller)))
     indices_expr = posargs[1]
     ndims = haskey(kwargs, :ndims) ? kwargs.ndims : get_ndims(caller)
     if typeof(ndims) <: Tuple
@@ -513,10 +534,16 @@ function parallel_indices_memopt(metadata_module::Module, metadata_function::Exp
             @IncoherentArgumentError("incoherent arguments memopt in $context: `optranges_drop_by_access_count=true` takes precedence over `optranges_drop_front`; do not set both for the same optvar (offending optvar: $s).")
         end
     end
+    inplacevars      = extract_inplacevars(inplace)
+    inplace_argspecs = compute_inplace_argspecs(kernel, inplacevars)
+    inplace_info     = Dict{Symbol,Any}()
     body = get_body(kernel)
     body = remove_return(body)
-    body = add_memopt(metadata_module, is_parallel_kernel, caller, package, body, indices, optvars, loopdim, loopsize, optranges, optranges_length, optranges_drop_front, optranges_drop_by_access_count, useshmemhalos, optimize_halo_read, useprivate; inplacevars=extract_inplacevars(inplace))
+    body = add_memopt(metadata_module, is_parallel_kernel, caller, package, body, indices, optvars, loopdim, loopsize, optranges, optranges_length, optranges_drop_front, optranges_drop_by_access_count, useshmemhalos, optimize_halo_read, useprivate; inplacevars=inplacevars, inplace_argspecs=inplace_argspecs, inplace_info=inplace_info)
     body = add_return(body, package)
+    if !isempty(get(inplace_info, :deferred_optvars, ()))
+        kernel = push_to_signature!(kernel, :($INPLACE_BUFFERS_VARNAME::Tuple)) # NOTE: hidden argument for the side buffers of the in-place arrays (passed by the memory-optimized launch; see src/inplace.jl).
+    end
     set_body!(kernel, body)
     indices = extract_tuple(indices)
     return :(@parallel_indices $(Expr(:tuple, indices[1:end-1]...)) ndims=$ndims inbounds=$inbounds padding=$padding memopt=false metadata_module=$metadata_module metadata_function=$metadata_function $kernel)  #TODO: the package and numbertype will have to be passed here further once supported as kwargs (currently removed from signature: package::Symbol, numbertype::DataType, )
@@ -532,7 +559,7 @@ function parallel_kernel(metadata_module::Module, metadata_function::Expr, calle
     double_buffering_opt = haskey(kwargs, :double_buffering_opt) ? kwargs.double_buffering_opt : get_double_buffering_opt(caller)
     kernelargs_for_db = splitarg.(extract_kernel_args(kernel)[1])
     double_buffer_args = compute_double_buffer_args(kernelargs_for_db)
-    check_inplace_declaration_args(kwargs, memopt, package, "@parallel <kernel>"; double_buffer_fields=Tuple(kernelargs_for_db[i][1] for i in double_buffer_args))
+    check_inplace_declaration_args(kwargs, memopt, package, "@parallel <kernel>"; double_buffer_fields=Tuple(kernelargs_for_db[i][1] for i in double_buffer_args), padding=padding)
     if !haskey(kwargs, :metadata_module)
         if memopt
             store_metadata(metadata_module, caller, ndims; double_buffer_args=double_buffer_args, double_buffering_opt=double_buffering_opt)
@@ -613,19 +640,60 @@ function parallel_call_memopt(caller::Module, metadata_expr::Union{Symbol,Expr},
     range_setup_exprs, range_arg = precompute_parallel_memopt_arg(ranges, "ranges")
     nthreads_nblocks_expr = :(ParallelStencil.compute_memopt_nthreads_nblocks(Val($metadata_expr.loopsizes), Val($metadata_expr.loopdim), Val($metadata_expr.stencilranges), $nthreads_x_max, $nthreads_max_memopt, $range_arg))
     shmem_expr = :(ParallelStencil.compute_memopt_shmem(Val($metadata_expr.shmem_optvars), Val($metadata_expr.use_shmemhalos), Val($metadata_expr.shmem_spans), Val($metadata_expr.shmem_dim1), Val($metadata_expr.shmem_dim2), $nthreads_var, $numbertype))
-    if async
+    standard_call = if async
+        :(@parallel_async memopt=false $configcall_kwarg_expr $range_arg $nblocks_var $nthreads_var shmem=$shmem_var $(backend_kwargs_expr...) $kernelcall)
+    else
+        :(@parallel memopt=false $configcall_kwarg_expr $range_arg $nblocks_var $nthreads_var shmem=$shmem_var $(backend_kwargs_expr...) $kernelcall)
+    end
+    launch_call = if package ∈ INPLACE_SUPPORTED_PACKAGES
+        quote
+            if ParallelStencil.has_inplace($metadata_expr)
+                $(parallel_call_memopt_inplace(package, metadata_expr, range_arg, nblocks_var, nthreads_var, shmem_var, kernelcall, backend_kwargs_expr, async, configcall_kwarg_expr))
+            else
+                $standard_call
+            end
+        end
+    else
+        standard_call
+    end
+    return quote
+        $(range_setup_exprs...)
+        local $nblocks_var, $nthreads_var = $nthreads_nblocks_expr
+        local $shmem_var = $shmem_expr
+        $launch_call
+    end
+end
+
+# Launch of a memory-optimized kernel with in-place arrays (see src/inplace.jl): pre-copy of the edge points to the side buffers, kernel launch with the side buffers as hidden last argument, commit of the side buffers; all on the same stream.
+function parallel_call_memopt_inplace(package::Symbol, metadata_expr::Union{Symbol,Expr}, range_arg::Union{Symbol,Expr}, nblocks_var::Symbol, nthreads_var::Symbol, shmem_var::Symbol, kernelcall::Expr, backend_kwargs_expr::Array, async::Bool, configcall_kwarg_expr::Expr)
+    stream_kwargs       = filter(x -> x.args[1] == :stream, backend_kwargs_expr)
+    other_kwargs        = filter(x -> x.args[1] != :stream, backend_kwargs_expr)
+    stream_expr         = isempty(stream_kwargs) ? ParallelKernel.default_stream(package) : stream_kwargs[end].args[2]
+    launch              = !any(x -> x.args[1] == :launch && x.args[2] === false, backend_kwargs_expr)
+    stream_var, arrays_var, bufs_var, ranges_var = gensym("stream"), gensym("inplace_arrays"), gensym("inplace_buffers"), gensym("inplace_ranges")
+    arg_vars            = [gensym("arg") for _ in kernelcall.args[2:end]]
+    arg_assignments     = [:(local $v = $a) for (v, a) in zip(arg_vars, kernelcall.args[2:end])]
+    kernelcall_inplace  = :($(kernelcall.args[1])($(arg_vars...), $bufs_var))
+    copy_args(to_buffer) = :(ParallelStencil.inplace_copy!(Val($(QuoteNode(package))), $arrays_var, $bufs_var, $to_buffer, $ranges_var, Val($metadata_expr.inplace_write_offsets), Val($metadata_expr.inplace_edges), Val($metadata_expr.loopsize), Val($metadata_expr.inplace_layout), $nblocks_var, $nthreads_var, $stream_var))
+    setup = quote
+        local $stream_var = $stream_expr
+        $(arg_assignments...)
+        local $arrays_var = ParallelStencil.inplace_arrays(Val($metadata_expr.inplace_argspecs), ($(arg_vars...),))
+        local $bufs_var   = ParallelStencil.inplace_buffers($arrays_var, Val($metadata_expr.inplace_layout), Val($metadata_expr.inplace_edges), Val($metadata_expr.loopsize), $nblocks_var, $nthreads_var, $stream_var)
+        local $ranges_var = ParallelStencil.ParallelKernel.promote_ranges($range_arg)
+    end
+    if !launch # NOTE: compile-only case (launch=false).
         return quote
-            $(range_setup_exprs...)
-            local $nblocks_var, $nthreads_var = $nthreads_nblocks_expr
-            local $shmem_var = $shmem_expr
-            @parallel_async memopt=false $configcall_kwarg_expr $range_arg $nblocks_var $nthreads_var shmem=$shmem_var $(backend_kwargs_expr...) $kernelcall
+            $setup
+            @parallel memopt=false $configcall_kwarg_expr $range_arg $nblocks_var $nthreads_var shmem=$shmem_var stream=$stream_var $(other_kwargs...) $kernelcall_inplace
         end
     else
         return quote
-            $(range_setup_exprs...)
-            local $nblocks_var, $nthreads_var = $nthreads_nblocks_expr
-            local $shmem_var = $shmem_expr
-            @parallel memopt=false $configcall_kwarg_expr $range_arg $nblocks_var $nthreads_var shmem=$shmem_var $(backend_kwargs_expr...) $kernelcall
+            $setup
+            $(copy_args(true))
+            @parallel_async memopt=false $configcall_kwarg_expr $range_arg $nblocks_var $nthreads_var shmem=$shmem_var stream=$stream_var $(other_kwargs...) $kernelcall_inplace
+            $(copy_args(false))
+            $(async ? :(begin end) : ParallelKernel.create_synccall(package, stream_var))
         end
     end
 end
@@ -671,8 +739,8 @@ end
 
 ## FUNCTIONS FOR APPLYING OPTIMISATIONS
 
-function add_memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Module, package::Symbol, body::Expr, indices::Union{Symbol,Expr}, optvars::Union{Expr,Symbol}, loopdim::Integer, loopsize::Integer, optranges::Union{Nothing, NamedTuple{t, <:NTuple{N,NTuple{3,UnitRange}} where N} where t}, optranges_length::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_front::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_by_access_count::Union{Nothing, NamedTuple{t, <:Any} where t}, useshmemhalos::Union{Nothing, NamedTuple{t, <:NTuple{N,Bool} where N} where t}, optimize_halo_read::Bool, useprivate::Bool; inplacevars::Tuple=())
-    memopt(metadata_module, is_parallel_kernel, caller, indices, optvars, loopdim, loopsize, optranges, optranges_length, optranges_drop_front, optranges_drop_by_access_count, useshmemhalos, optimize_halo_read, useprivate, body; package=package, inplacevars=inplacevars)
+function add_memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Module, package::Symbol, body::Expr, indices::Union{Symbol,Expr}, optvars::Union{Expr,Symbol}, loopdim::Integer, loopsize::Integer, optranges::Union{Nothing, NamedTuple{t, <:NTuple{N,NTuple{3,UnitRange}} where N} where t}, optranges_length::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_front::Union{Nothing, NamedTuple{t, <:Any} where t}, optranges_drop_by_access_count::Union{Nothing, NamedTuple{t, <:Any} where t}, useshmemhalos::Union{Nothing, NamedTuple{t, <:NTuple{N,Bool} where N} where t}, optimize_halo_read::Bool, useprivate::Bool; inplacevars::Tuple=(), inplace_argspecs::Dict=Dict(), inplace_info::Union{Nothing,Dict}=nothing)
+    memopt(metadata_module, is_parallel_kernel, caller, indices, optvars, loopdim, loopsize, optranges, optranges_length, optranges_drop_front, optranges_drop_by_access_count, useshmemhalos, optimize_halo_read, useprivate, body; package=package, inplacevars=inplacevars, inplace_argspecs=inplace_argspecs, inplace_info=inplace_info)
 end
 
 

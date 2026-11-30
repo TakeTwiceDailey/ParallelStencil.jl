@@ -20,6 +20,17 @@ end
 #(...)
 @parallel diffusion3D_step!(...)
 ```
+Memory-optimized kernels can furthermore update arrays in place, i.e. read an array with a stencil and write the result to the same array, which halves the memory needed for explicit time integration (e.g. `T = T + dt*f(T)` instead of `T2 = T + dt*f(T)`) and enables low-storage Runge-Kutta schemes. The arrays updated in place are given with the keyword argument `inplace` (supported for three-dimensional kernels with the CUDA and AMDGPU backends):
+```julia
+@parallel memopt=true inplace=T function diffusion3D_step!(T, ...)
+    @inn(T) = @inn(T) + dt*(...)
+    return
+end
+#(...)
+@parallel diffusion3D_step!(T, ...)
+```
+All reads of an in-place array within the kernel see the values from before the kernel launch, giving the same result as using a separate output array. Internally, the new values of the points that are read by other thread blocks are written to a small side buffer and committed after the kernel. These side buffers are cached; they can be released with `ParallelStencil.free_inplace_buffers!()`. In-place arrays must not be read after they have been written within the kernel (store a new value that is needed again in a local variable), and kernels with in-place arrays cannot be used within [`@hide_communication`](@ref) or differentiated automatically.
+
 Note that arrays are automatically allocated on the hardware chosen for the computations (GPU or CPU) when using the provided allocation macros: [`@zeros`](@ref), [`@ones`](@ref), [`@rand`](@ref), [`@falses`](@ref), [`@trues`](@ref), [`@fill`](@ref). The array types matching the chosen package and number type are available in the module [`Data`](@ref data-module) that [`@init_parallel_stencil`](@ref) creates in the calling module (e.g. `Data.Array`).
 
 
