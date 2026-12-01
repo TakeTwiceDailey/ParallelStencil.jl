@@ -72,6 +72,46 @@ inplace_buffer_length(bx::Integer, by::Integer, bz::Integer, nbx::Integer, nby::
     return brick_index*inplace_nb_edgepoints(bx, by, bz, e) + local_index
 end
 
+# Fast evaluation of inplace_buffer_index in the kernel: the part that depends only on the thread and its brick (the "index context") is
+# computed once before the z-loop, in 32-bit arithmetic except for the brick offset; per z-plane, only a few 32-bit operations remain.
+# Context: (brick offset, z-plane local index without the plane part, column base index, column stride per z-plane, bx*by); the column base
+# index is 0 for columns that are not x- or y-edges (it is >= 1 otherwise). `bz` and `e` are compile-time constants.
+@inline function inplace_index_context(tx, ty, bx, by, blkx, blky, blkz, nbx, nby, ::Val{bz}, ::Val{e}) where {bz, e}
+    tx, ty, bx, by = tx % Int32, ty % Int32, bx % Int32, by % Int32
+    zlo  = Int32(min(e[5], bz)); zhi = Int32(min(e[6], bz - min(e[5], bz))); nze = zlo + zhi
+    xlo  = min(Int32(e[1]), bx); xhi = min(Int32(e[2]), bx - xlo); nxe = xlo + xhi
+    ylo  = min(Int32(e[3]), by); yhi = min(Int32(e[4]), by - ylo); nye = ylo + yhi
+    bxby = bx*by
+    a_z  = (ty - Int32(1))*bx + tx
+    if (ty <= ylo) | (ty > by - yhi)
+        ky    = (ty <= ylo) ? (ty - Int32(1)) : (ylo + ty - (by - yhi) - Int32(1))
+        a_col = nze*bxby + ky*bx + tx
+        s_col = nye*bx
+    elseif (tx <= xlo) | (tx > bx - xhi)
+        kx    = (tx <= xlo) ? (tx - Int32(1)) : (xlo + tx - (bx - xhi) - Int32(1))
+        a_col = nze*bxby + (Int32(bz) - nze)*nye*bx + (ty - ylo - Int32(1))*nxe + kx + Int32(1)
+        s_col = (by - nye)*nxe
+    else
+        a_col = Int32(0)
+        s_col = Int32(0)
+    end
+    nbe  = nze*bxby + (Int32(bz) - nze)*nye*bx + (Int32(bz) - nze)*(by - nye)*nxe
+    base = (((Int64(blkz) - 1)*Int64(nby) + (Int64(blky) - 1))*Int64(nbx) + (Int64(blkx) - 1))*Int64(nbe)
+    return (base, a_z, a_col, s_col, bxby)
+end
+
+# Index of the point at brick-local z-position `tz` in the compact side buffer, given the index context of the thread; 0 if it is not an edge point (equal to inplace_buffer_index).
+@inline function inplace_buffer_index_tz(ctx::Tuple{Int64,Int32,Int32,Int32,Int32}, tz, ::Val{bz}, ::Val{e}) where {bz, e}
+    base, a_z, a_col, s_col, bxby = ctx
+    tz  = tz % Int32
+    zlo = Int32(min(e[5], bz)); zhi = Int32(min(e[6], bz - min(e[5], bz)))
+    if     tz <= zlo                 return base + Int64((tz - Int32(1))*bxby + a_z)
+    elseif tz > Int32(bz) - zhi      return base + Int64((zlo + tz - (Int32(bz) - zhi) - Int32(1))*bxby + a_z)
+    elseif a_col != Int32(0)         return base + Int64(a_col + (tz - zlo - Int32(1))*s_col)
+    else                             return Int64(0)
+    end
+end
+
 # Local position (tx, ty, tz) of the `li`-th edge point of a brick (inverse of the brick-local part of `inplace_buffer_index`).
 @inline function inplace_edge_point(li::Int, bx::Int, by::Int, bz::Int, e::NTuple{6,Int})
     xlo, xhi, ylo, yhi, zlo, zhi = inplace_clamped_edges(bx, by, bz, e)

@@ -1,6 +1,6 @@
 using Test
 using ParallelStencil
-import ParallelStencil: inplace_buffer_index, inplace_buffer_length, inplace_nb_edgepoints, inplace_edge_point, inplace_commit_entry!, inplace_commit_parts, inplace_commit_count, inplace_commit_li, inplace_slab, define_inplace_meta
+import ParallelStencil: inplace_buffer_index, inplace_buffer_length, inplace_nb_edgepoints, inplace_edge_point, inplace_commit_entry!, inplace_commit_parts, inplace_commit_count, inplace_commit_li, inplace_slab, inplace_index_context, inplace_buffer_index_tz, define_inplace_meta
 
 # Unit tests of the backend-independent logic of in-place updates (keyword argument `inplace`; see src/inplace.jl): the side buffer indexing
 # and the deferral of the writes at the thread block edges. The latter is verified by simulating the memory-optimized execution on the CPU
@@ -38,6 +38,17 @@ function check_bijection(bx, by, bz, nbx, nby, nbz, e)
         end
     end
     return all(seen) && (nb_edge == n)
+end
+
+# The in-kernel evaluation of the buffer index (index context per thread + per z-plane part) must equal inplace_buffer_index.
+function check_index_context(bx, by, bz, nbx, nby, nbz, e)
+    for blkz=1:nbz, blky=1:nby, blkx=1:nbx, ty=1:by, tx=1:bx
+        ctx = inplace_index_context(Int32(tx), Int32(ty), Int32(bx), Int32(by), Int32(blkx), Int32(blky), Int32(blkz), Int32(nbx), Int32(nby), Val(bz), Val(e))
+        for tz=1:bz
+            (inplace_buffer_index_tz(ctx, tz, Val(bz), Val(e)) == inplace_buffer_index(tx, ty, tz, bx, by, bz, blkx, blky, blkz, nbx, nby, e)) || return false
+        end
+    end
+    return true
 end
 
 # inplace_edge_point must enumerate the edge points of a brick in the order of the brick-local part of inplace_buffer_index.
@@ -155,6 +166,11 @@ const STENCILS = [ # (name, read offsets, write location)
     @testset "compact buffer index is a bijection onto 1:length" begin
         for e in ((1,1,1,1,1,1), (0,2,1,0,3,0), (4,0,0,0,2,3), (40,0,0,0,0,0), (5,5,5,5,5,5), (0,0,0,0,0,0)), (bx, by, bz) in ((8,4,5), (4,4,3), (3,2,2), (1,1,1))
             @test check_bijection(bx, by, bz, 3, 2, 2, e)
+        end
+    end
+    @testset "in-kernel buffer index (index context) equals the buffer index" begin
+        for e in ((1,1,1,1,1,1), (0,2,1,0,3,0), (4,0,0,0,2,3), (40,0,0,0,0,0), (5,5,5,5,5,5), (0,0,0,0,0,0)), (bx, by, bz) in ((8,4,5), (4,4,3), (3,2,2), (1,1,1), (32,4,32))
+            @test check_index_context(bx, by, bz, 3, 2, 2, e)
         end
     end
     @testset "edge point enumeration is the inverse of the buffer index" begin

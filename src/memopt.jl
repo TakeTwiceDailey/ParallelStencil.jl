@@ -756,9 +756,9 @@ function protect_inplace_writes(body::Expr, inplacevars::Tuple)
     end
 end
 
-# Insert at the beginning of the body (i.e. of each iteration of the z-loop) the saving of the old value of the written point of each deferred in-place array to its side buffer, if it is an edge point. The read of the old value is a regular stencil access at the write location, which is therefore served from on-chip memory (the write location is among the offsets of the array); the save is completed in restore_inplace_writes. The new value written later by the same thread overwrites the saved one; the saved value is only committed if the kernel does not write the point (e.g. at boundaries).
+# Insert at the beginning of the body (i.e. of each iteration of the z-loop), for each deferred in-place array, the computation of the side buffer index of the written point (used by the write; see restore_inplace_writes) and the saving of the old value of the written point to the side buffer, if it is an edge point. The read of the old value is a regular stencil access at the write location, which is therefore served from on-chip memory (the write location is among the offsets of the array). The new value written later by the same thread overwrites the saved one; the saved value is only committed if the kernel does not write the point (e.g. at boundaries).
 function insert_inplace_saves(body::Expr, inplace_meta::NamedTuple, indices::NTuple{N,<:Union{Symbol,Expr}} where N)
-    if isempty(inplace_meta.deferred_optvars) || (get(ENV, "PS_INPLACE_NO_SAVE", "0") == "1") return body end # NOTE: PS_INPLACE_NO_SAVE is a temporary internal switch for performance diagnostics (without the saves, edge points that the kernel does not write receive garbage at the commit).
+    if isempty(inplace_meta.deferred_optvars) return body end
     saves = [Expr(:call, INPLACE_SAVE_MARKER, k, A, regtarget(A, inplace_meta.write_offsets[k], indices)) for (k, A) in enumerate(inplace_meta.deferred_optvars)]
     return quote
         $(saves...)
@@ -766,22 +766,26 @@ function insert_inplace_saves(body::Expr, inplace_meta::NamedTuple, indices::NTu
     end
 end
 
-# Restore the writes to in-place arrays. Writes to deferred in-place arrays become conditional: points read by other thread blocks (edge points) are written to the side buffer instead (committed after the kernel; see src/inplace.jl).
+# Restore the writes to in-place arrays. Writes to deferred in-place arrays become conditional: points read by other thread blocks (edge points) are written to the side buffer instead (committed after the kernel; see src/inplace.jl). The index contexts of the side buffer indices are computed at the beginning of the kernel (before the z-loop).
 function restore_inplace_writes(body::Expr, inplace_meta::NamedTuple, i::Symbol, loopsize::Integer, indices::NTuple{N,<:Union{Symbol,Expr}} where N)
-    bufindex_expr(e) = :(ParallelStencil.inplace_buffer_index(ParallelStencil.@threadIdx().x, ParallelStencil.@threadIdx().y, $i, ParallelStencil.@blockDim().x, ParallelStencil.@blockDim().y, $loopsize, ParallelStencil.@blockIdx().x, ParallelStencil.@blockIdx().y, ParallelStencil.@blockIdx().z, ParallelStencil.@gridDim().x, ParallelStencil.@gridDim().y, $e))
-    return postwalk(body) do ex
+    body = postwalk(body) do ex
         if isa(ex, Expr) && ex.head == :call && !isempty(ex.args) && ex.args[1] === INPLACE_SAVE_MARKER
             k, A, oldvalue = ex.args[2], ex.args[3], ex.args[4]
-            w        = inplace_meta.write_offsets[k]
-            p        = Tuple(:($(indices[d]) + $(w[d])) for d in 1:3)
-            j        = gensym_world("inplace_bufindex", @__MODULE__)
-            buf      = :($INPLACE_BUFFERS_VARNAME[$k])
-            bufwrite = (inplace_meta.layout === :compact) ? :($buf[$j] = $oldvalue) : :($buf[$(p...)] = $oldvalue)
-            return quote
-                $j = $(bufindex_expr(inplace_meta.edges[k]))
+            w   = inplace_meta.write_offsets[k]
+            p   = Tuple(:($(indices[d]) + $(w[d])) for d in 1:3)
+            j   = inplace_meta.index_vars[k]
+            buf = :($INPLACE_BUFFERS_VARNAME[$k])
+            bufindex = (inplace_meta.layout === :compact) ? :(ParallelStencil.inplace_buffer_index_tz($(inplace_meta.context_vars[k]), $i, Val($loopsize), Val($(inplace_meta.edges[k])))) :
+                                                             :(ParallelStencil.inplace_buffer_index_tz($(inplace_meta.context_vars[k]), $i, Val($loopsize), Val($(inplace_meta.edges[k]))) != 0 ? 1 : 0)
+            bufwrite = (inplace_meta.layout === :compact) ? :(@inbounds $buf[$j] = $oldvalue) : :($buf[$(p...)] = $oldvalue) # NOTE: the compact side buffer index is in bounds by construction (see inplace_buffer_index and test_inplace.jl).
+            save = !inplace_meta.save ? :(begin end) : quote
                 if ($j != 0) && (0 < $(p[1]) <= size($A, 1)) && (0 < $(p[2]) <= size($A, 2)) && (0 < $(p[3]) <= size($A, 3))
                     $bufwrite
                 end
+            end
+            return quote
+                $j = $bufindex
+                $save
             end
         end
         if isa(ex, Expr) && ex.head == :call && !isempty(ex.args) && ex.args[1] === INPLACE_WRITE_MARKER
@@ -790,13 +794,12 @@ function restore_inplace_writes(body::Expr, inplace_meta::NamedTuple, i::Symbol,
             if isnothing(k)
                 return Expr(head, :($A[$(indices_expr...)]), rhs)
             else
-                v, j     = gensym_world("inplace_value", @__MODULE__), gensym_world("inplace_bufindex", @__MODULE__)
-                e        = inplace_meta.edges[k]
+                v        = gensym_world("inplace_value", @__MODULE__)
+                j        = inplace_meta.index_vars[k]
                 buf      = :($INPLACE_BUFFERS_VARNAME[$k])
-                bufwrite = (inplace_meta.layout === :compact) ? :($buf[$j] = $v) : :($buf[$(indices_expr...)] = $v)
+                bufwrite = (inplace_meta.layout === :compact) ? :(@inbounds $buf[$j] = $v) : :($buf[$(indices_expr...)] = $v)
                 return quote
                     $v = $rhs
-                    $j = $(bufindex_expr(e))
                     if $j == 0
                         $(Expr(head, :($A[$(indices_expr...)]), v))
                     else
@@ -806,6 +809,12 @@ function restore_inplace_writes(body::Expr, inplace_meta::NamedTuple, i::Symbol,
             end
         end
         return ex
+    end
+    contexts = [:($(inplace_meta.context_vars[k]) = ParallelStencil.inplace_index_context(ParallelStencil.@threadIdx().x, ParallelStencil.@threadIdx().y, ParallelStencil.@blockDim().x, ParallelStencil.@blockDim().y, ParallelStencil.@blockIdx().x, ParallelStencil.@blockIdx().y, ParallelStencil.@blockIdx().z, ParallelStencil.@gridDim().x, ParallelStencil.@gridDim().y, Val($loopsize), Val($(inplace_meta.edges[k]))))
+                for k in 1:length(inplace_meta.deferred_optvars)]
+    return isempty(contexts) ? body : quote
+        $(contexts...)
+        $body
     end
 end
 
@@ -825,7 +834,10 @@ function define_inplace_meta(inplace_optvars::Tuple, inplace_write_offsets::Dict
                         if !haskey(inplace_argspecs, A) @IncoherentArgumentError("incoherent arguments memopt in @parallel[_indices] <kernel>: the in-place array $A must be a kernel argument or a field of a kernel argument (e.g. `V.x`).") end
                         inplace_argspecs[A]
                     end for A in deferred_optvars)
-    return (optvars=syms, deferred_optvars=deferred_optvars, deferred_syms=Tuple(dotted_expr_to_symbol(A) for A in deferred_optvars), write_offsets=write_offsets, edges=edges, argspecs=argspecs, layout=layout)
+    save          = get(ENV, "PS_INPLACE_NO_SAVE", "0") != "1"               # NOTE: temporary internal switch for performance diagnostics (`1`: no saves of the old values of the edge points; edge points that the kernel does not write then receive garbage at the commit).
+    context_vars  = Tuple(gensym_world("inplace_index_context", @__MODULE__) for _ in deferred_optvars)
+    index_vars    = Tuple(gensym_world("inplace_bufindex", @__MODULE__) for _ in deferred_optvars)
+    return (optvars=syms, deferred_optvars=deferred_optvars, deferred_syms=Tuple(dotted_expr_to_symbol(A) for A in deferred_optvars), write_offsets=write_offsets, edges=edges, argspecs=argspecs, layout=layout, save=save, context_vars=context_vars, index_vars=index_vars)
 end
 
 # Safety net: after the register substitution, no read of an (optimized) in-place array may be left to global memory.
