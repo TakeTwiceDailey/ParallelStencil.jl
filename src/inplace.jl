@@ -5,8 +5,9 @@
 # stencil reach of the block edges, called "edge points" here) must however not reach the array before the kernel has completed, as
 # the thread blocks are not ordered. Therefore, the kernel writes the new values of the edge points to a side buffer, and a commit
 # kernel copies them into the array after the kernel. As the kernel might not write all edge points (e.g. due to boundary conditions),
-# the side buffer is initialized with the old values of the edge points by a pre-copy kernel; the commit therefore never introduces
-# values that were not written by the kernel.
+# the kernel first stores the old value of each edge point in the side buffer (served from on-chip memory, as the write location is
+# among the cached offsets), before any write to it; the commit therefore never introduces values that were not written by the kernel.
+# The commit kernel is launched with one thread block per brick and iterates only over the edge points of its brick.
 #
 # Geometry: the memory-optimized kernel is launched with thread blocks of size (bx, by, 1) and loops over `loopsize` (= bz) points in
 # z-dimension; a thread block covers therefore a brick of (bx, by, bz) points. The local position of a point within its brick is
@@ -64,33 +65,51 @@ inplace_buffer_length(bx::Integer, by::Integer, bz::Integer, nbx::Integer, nby::
     return brick_index*inplace_nb_edgepoints(bx, by, bz, e) + local_index
 end
 
-# Pre-copy (`to_buffer=true`) or commit (`to_buffer=false`) of the point written by the thread with range indices (gx, gy, gz) of the memory-optimized kernel (called by the backend copy kernels).
-@inline function inplace_copy_point!(A, buf, to_buffer::Bool, ranges, w::NTuple{3,Int}, e::NTuple{6,Int}, bdims::NTuple{3,Int}, nblocks_xy::NTuple{2,Int}, ::Val{layout}, gx::Integer, gy::Integer, gz::Integer) where {layout}
+# Local position (tx, ty, tz) of the `li`-th edge point of a brick (inverse of the brick-local part of `inplace_buffer_index`).
+@inline function inplace_edge_point(li::Int, bx::Int, by::Int, bz::Int, e::NTuple{6,Int})
+    xlo, xhi, ylo, yhi, zlo, zhi = inplace_clamped_edges(bx, by, bz, e)
+    nxe, nye, nze = xlo + xhi, ylo + yhi, zlo + zhi
+    r   = li - 1
+    nzp = nze*bx*by
+    if r < nzp
+        kz, r2 = divrem(r, bx*by)
+        ky, kx = divrem(r2, bx)
+        return kx + 1, ky + 1, (kz < zlo) ? (kz + 1) : (bz - zhi + (kz - zlo) + 1)
+    end
+    r  -= nzp
+    nyp = (bz - nze)*nye*bx
+    if r < nyp
+        q, kx  = divrem(r, bx)
+        zi, ky = divrem(q, nye)
+        return kx + 1, (ky < ylo) ? (ky + 1) : (by - yhi + (ky - ylo) + 1), zi + zlo + 1
+    end
+    r     -= nyp
+    q, kx  = divrem(r, nxe)
+    zi, yi = divrem(q, by - nye)
+    return (kx < xlo) ? (kx + 1) : (bx - xhi + (kx - xlo) + 1), yi + ylo + 1, zi + zlo + 1
+end
+
+# Commit of the `li`-th edge point of brick (blkx, blky, blkz) (called by the backend commit kernels; `e` and `bdims` should be compile-time constants for performance).
+@inline function inplace_commit_entry!(A, buf, ranges, w::NTuple{3,Int}, e::NTuple{6,Int}, bdims::NTuple{3,Int}, nblocks_xy::NTuple{2,Int}, ::Val{layout}, li::Int, blkx::Int, blky::Int, blkz::Int) where {layout}
     bx, by, bz = bdims
-    gx, gy, gz = Int(gx), Int(gy), Int(gz)
-    tx, blkx = (gx - 1) % bx + 1, (gx - 1) ÷ bx + 1
-    ty, blky = (gy - 1) % by + 1, (gy - 1) ÷ by + 1
-    tz, blkz = (gz - 1) % bz + 1, (gz - 1) ÷ bz + 1
-    j = inplace_buffer_index(tx, ty, tz, bx, by, bz, blkx, blky, blkz, nblocks_xy[1], nblocks_xy[2], e)
-    if j != 0
+    tx, ty, tz = inplace_edge_point(li, bx, by, bz, e)
+    gx, gy, gz = (blkx - 1)*bx + tx, (blky - 1)*by + ty, (blkz - 1)*bz + tz
+    if (gx <= length(ranges[1])) && (gy <= length(ranges[2])) && (gz <= length(ranges[3]))
         px, py, pz = ranges[1][gx] + w[1], ranges[2][gy] + w[2], ranges[3][gz] + w[3]
         if (1 <= px <= size(A, 1)) && (1 <= py <= size(A, 2)) && (1 <= pz <= size(A, 3))
             if layout === :compact
-                if to_buffer buf[j] = A[px, py, pz]
-                else         A[px, py, pz] = buf[j]
-                end
+                j = ((blkz - 1)*nblocks_xy[2] + (blky - 1))*nblocks_xy[1]*inplace_nb_edgepoints(bx, by, bz, e) + (blkx - 1)*inplace_nb_edgepoints(bx, by, bz, e) + li
+                @inbounds A[px, py, pz] = buf[j]
             else
-                if to_buffer buf[px, py, pz] = A[px, py, pz]
-                else         A[px, py, pz] = buf[px, py, pz]
-                end
+                @inbounds A[px, py, pz] = buf[px, py, pz]
             end
         end
     end
     return nothing
 end
 
-# Launch of the copy kernel of a backend; implemented in the extensions.
-inplace_copy_backend!(::Val{package}, args...) where {package} = @NotLoadedError("in-place updates (keyword argument `inplace`): the extension for the package $package is not loaded.")
+# Launch of the commit kernel of a backend; implemented in the extensions.
+inplace_commit_backend!(::Val{package}, args...) where {package} = @NotLoadedError("in-place updates (keyword argument `inplace`): the extension for the package $package is not loaded.")
 
 has_inplace(metadata::Module) = isdefined(metadata, :inplace_deferred_optvars) && !isempty(metadata.inplace_deferred_optvars)
 
@@ -123,11 +142,11 @@ function free_inplace_buffers!()
     return nothing
 end
 
-function inplace_copy!(::Val{package}, arrays::Tuple, bufs::Tuple, to_buffer::Bool, ranges, ::Val{write_offsets}, ::Val{edges}, ::Val{loopsize}, ::Val{layout}, nblocks, nthreads, stream) where {package, write_offsets, edges, loopsize, layout}
-    bdims      = (Int(nthreads[1]), Int(nthreads[2]), Int(loopsize))
-    nblocks_xy = (Int(nblocks[1]), Int(nblocks[2]))
+function inplace_commit!(::Val{package}, arrays::Tuple, bufs::Tuple, ranges, ::Val{write_offsets}, ::Val{edges}, ::Val{loopsize}, ::Val{layout}, nblocks, nthreads, stream) where {package, write_offsets, edges, loopsize, layout}
+    bdims = (Int(nthreads[1]), Int(nthreads[2]), Int(loopsize))
+    nbs   = (Int(nblocks[1]), Int(nblocks[2]), Int(nblocks[3]))
     for k in 1:length(arrays)
-        inplace_copy_backend!(Val(package), arrays[k], bufs[k], to_buffer, ranges, write_offsets[k], edges[k], bdims, nblocks_xy, Val(layout), stream)
+        inplace_commit_backend!(Val(package), arrays[k], bufs[k], ranges, write_offsets[k], Val(edges[k]), Val(bdims), nbs, Val(layout), stream)
     end
     return nothing
 end

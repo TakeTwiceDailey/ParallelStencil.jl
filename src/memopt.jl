@@ -118,6 +118,7 @@ function memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Modul
     inplace_meta = define_inplace_meta(inplace_optvars, inplace_write_offsets, offset_mins, offset_maxs, inplace_argspecs)
     if !isnothing(inplace_info) inplace_info[:deferred_optvars] = inplace_meta.deferred_optvars end
     body = protect_inplace_writes(body, inplacevars)
+    body = insert_inplace_saves(body, inplace_meta, indices)
 
     if loopdim == 2
                 loopentrys = Dict(A => 1 - (offset_maxs[A][2] - offset_mins[A][2]) for A in optvars)
@@ -634,7 +635,7 @@ $(( # NOTE: the if statement is not needed here as we only deal with registers
     else
         @ArgumentError("memopt: only loopdim=3 is currently supported.")
     end
-    body = restore_inplace_writes(body, inplace_meta, i, loopsize)
+    body = restore_inplace_writes(body, inplace_meta, i, loopsize, indices)
     store_metadata(metadata_module, is_parallel_kernel, caller, offset_mins, offset_maxs, offsets, optvars, shmem_optvars, use_any_shmem, loopdim, loopsize, optranges, use_shmemhalos, useprivate, optranges_length_resolved, optranges_drop_front_resolved, optranges_drop_by_count_resolved, explicit_length_syms, explicit_drop_front_syms, explicit_drop_by_count_syms; inplace_meta=inplace_meta)
     # @show QuoteNode(ParallelKernel.simplify_varnames!(ParallelKernel.remove_linenumbernodes!(deepcopy(body))))
     return body
@@ -755,9 +756,34 @@ function protect_inplace_writes(body::Expr, inplacevars::Tuple)
     end
 end
 
+# Insert at the beginning of the body (i.e. of each iteration of the z-loop) the saving of the old value of the written point of each deferred in-place array to its side buffer, if it is an edge point. The read of the old value is a regular stencil access at the write location, which is therefore served from on-chip memory (the write location is among the offsets of the array); the save is completed in restore_inplace_writes. The new value written later by the same thread overwrites the saved one; the saved value is only committed if the kernel does not write the point (e.g. at boundaries).
+function insert_inplace_saves(body::Expr, inplace_meta::NamedTuple, indices::NTuple{N,<:Union{Symbol,Expr}} where N)
+    if isempty(inplace_meta.deferred_optvars) || (get(ENV, "PS_INPLACE_NO_SAVE", "0") == "1") return body end # NOTE: PS_INPLACE_NO_SAVE is a temporary internal switch for performance diagnostics (without the saves, edge points that the kernel does not write receive garbage at the commit).
+    saves = [Expr(:call, INPLACE_SAVE_MARKER, k, A, regtarget(A, inplace_meta.write_offsets[k], indices)) for (k, A) in enumerate(inplace_meta.deferred_optvars)]
+    return quote
+        $(saves...)
+        $body
+    end
+end
+
 # Restore the writes to in-place arrays. Writes to deferred in-place arrays become conditional: points read by other thread blocks (edge points) are written to the side buffer instead (committed after the kernel; see src/inplace.jl).
-function restore_inplace_writes(body::Expr, inplace_meta::NamedTuple, i::Symbol, loopsize::Integer)
+function restore_inplace_writes(body::Expr, inplace_meta::NamedTuple, i::Symbol, loopsize::Integer, indices::NTuple{N,<:Union{Symbol,Expr}} where N)
+    bufindex_expr(e) = :(ParallelStencil.inplace_buffer_index(ParallelStencil.@threadIdx().x, ParallelStencil.@threadIdx().y, $i, ParallelStencil.@blockDim().x, ParallelStencil.@blockDim().y, $loopsize, ParallelStencil.@blockIdx().x, ParallelStencil.@blockIdx().y, ParallelStencil.@blockIdx().z, ParallelStencil.@gridDim().x, ParallelStencil.@gridDim().y, $e))
     return postwalk(body) do ex
+        if isa(ex, Expr) && ex.head == :call && !isempty(ex.args) && ex.args[1] === INPLACE_SAVE_MARKER
+            k, A, oldvalue = ex.args[2], ex.args[3], ex.args[4]
+            w        = inplace_meta.write_offsets[k]
+            p        = Tuple(:($(indices[d]) + $(w[d])) for d in 1:3)
+            j        = gensym_world("inplace_bufindex", @__MODULE__)
+            buf      = :($INPLACE_BUFFERS_VARNAME[$k])
+            bufwrite = (inplace_meta.layout === :compact) ? :($buf[$j] = $oldvalue) : :($buf[$(p...)] = $oldvalue)
+            return quote
+                $j = $(bufindex_expr(inplace_meta.edges[k]))
+                if ($j != 0) && (0 < $(p[1]) <= size($A, 1)) && (0 < $(p[2]) <= size($A, 2)) && (0 < $(p[3]) <= size($A, 3))
+                    $bufwrite
+                end
+            end
+        end
         if isa(ex, Expr) && ex.head == :call && !isempty(ex.args) && ex.args[1] === INPLACE_WRITE_MARKER
             head, A, rhs, indices_expr = ex.args[2].value, ex.args[3], ex.args[4], ex.args[5:end]
             k = findfirst(==(ParallelStencil.ParallelKernel.strip_parent(A)), inplace_meta.deferred_optvars)
@@ -770,7 +796,7 @@ function restore_inplace_writes(body::Expr, inplace_meta::NamedTuple, i::Symbol,
                 bufwrite = (inplace_meta.layout === :compact) ? :($buf[$j] = $v) : :($buf[$(indices_expr...)] = $v)
                 return quote
                     $v = $rhs
-                    $j = ParallelStencil.inplace_buffer_index(ParallelStencil.@threadIdx().x, ParallelStencil.@threadIdx().y, $i, ParallelStencil.@blockDim().x, ParallelStencil.@blockDim().y, $loopsize, ParallelStencil.@blockIdx().x, ParallelStencil.@blockIdx().y, ParallelStencil.@blockIdx().z, ParallelStencil.@gridDim().x, ParallelStencil.@gridDim().y, $e)
+                    $j = $(bufindex_expr(e))
                     if $j == 0
                         $(Expr(head, :($A[$(indices_expr...)]), v))
                     else

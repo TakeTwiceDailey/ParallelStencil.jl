@@ -44,6 +44,7 @@ const FULLRANGE_THRESHOLD            = 1
 const INPLACE_SUPPORTED_PACKAGES     = (PKG_CUDA, PKG_AMDGPU)
 const INPLACE_BUFFERS_VARNAME        = gensym_world("__inplace_buffers__", @__MODULE__) # NOTE: hidden kernel argument holding the side buffers of the in-place arrays (see src/inplace.jl).
 const INPLACE_WRITE_MARKER           = gensym_world("__inplace_write__", @__MODULE__) # NOTE: used to temporarily hide writes to in-place arrays from the register substitution of memopt (see protect_inplace_writes).
+const INPLACE_SAVE_MARKER            = gensym_world("__inplace_save__", @__MODULE__)  # NOTE: marks where the old values of the edge points of in-place arrays are saved to the side buffers (see insert_inplace_saves).
 const NOEXPR                         = :(begin end)
 const MOD_METADATA_PS                = gensym_world("__metadata_PS__", @__MODULE__) # # TODO: name mangling should be used here later, or if there is any sense to leave it like that then at check whether it's available must be done before creating it
 

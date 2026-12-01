@@ -1,12 +1,13 @@
 using Test
 using ParallelStencil
-import ParallelStencil: inplace_buffer_index, inplace_buffer_length, inplace_nb_edgepoints, inplace_copy_point!, define_inplace_meta
+import ParallelStencil: inplace_buffer_index, inplace_buffer_length, inplace_nb_edgepoints, inplace_edge_point, inplace_commit_entry!, define_inplace_meta
 
 # Unit tests of the backend-independent logic of in-place updates (keyword argument `inplace`; see src/inplace.jl): the side buffer indexing
 # and the deferral of the writes at the thread block edges. The latter is verified by simulating the memory-optimized execution on the CPU
 # with an adversarial (random) execution order of the thread blocks (bricks): every brick reads all values it needs before writing (as the
 # on-chip caching guarantees within a thread block), and the bricks are executed one after the other, such that any value read by a brick
-# that was overwritten by another brick before would be detected.
+# that was overwritten by another brick before would be detected. As in the kernel, every brick first saves the old values of its edge
+# points (within the array) to the side buffer, then writes; the commit iterates over the edge points of each brick (inplace_commit_entry!).
 
 # Deterministic pseudo-random data and permutations (avoids a dependency on Random).
 pseudo_rand(dims, seed) = reshape([(hash((i, seed)) % 1_000_003) / 1_000_003 for i in 1:prod(dims)], dims)
@@ -36,6 +37,16 @@ function check_bijection(bx, by, bz, nbx, nby, nbz, e)
     return all(seen) && (nb_edge == n)
 end
 
+# inplace_edge_point must enumerate the edge points of a brick in the order of the brick-local part of inplace_buffer_index.
+function check_edge_point_inverse(bx, by, bz, e)
+    for li in 1:inplace_nb_edgepoints(bx, by, bz, e)
+        tx, ty, tz = inplace_edge_point(li, bx, by, bz, e)
+        ((1 <= tx <= bx) && (1 <= ty <= by) && (1 <= tz <= bz)) || return false
+        (inplace_buffer_index(tx, ty, tz, bx, by, bz, 1, 1, 1, 1, 1, e) == li) || return false
+    end
+    return true
+end
+
 # Simulation of an in-place kernel `T[P+w] = Σ_o c_o*T[P+o]`, written only where all reads are in bounds (the other points are not written, as e.g. for boundary conditions).
 function simulate_inplace(T0, reads, w, ranges, bdims, layout; seed=1)
     bx, by, bz = bdims
@@ -54,9 +65,6 @@ function simulate_inplace(T0, reads, w, ranges, bdims, layout; seed=1)
     nbx, nby, nbz = cld(length(ranges[1]), bx), cld(length(ranges[2]), by), cld(length(ranges[3]), bz)
     buf = (layout === :compact) ? fill(NaN, inplace_buffer_length(bx, by, bz, nbx, nby, nbz, e)) : fill(NaN, size(T))
     lengths = length.(ranges)
-    for gz in 1:lengths[3], gy in 1:lengths[2], gx in 1:lengths[1]
-        inplace_copy_point!(T, buf, true, ranges, w, e, bdims, (nbx, nby), Val(layout), gx, gy, gz)    # pre-copy
-    end
     bricks = pseudo_shuffle(vec([(i, j, k) for i in 1:nbx, j in 1:nby, k in 1:nbz]), seed)
     for (blkx, blky, blkz) in bricks
         writes = []
@@ -64,8 +72,12 @@ function simulate_inplace(T0, reads, w, ranges, bdims, layout; seed=1)
             gx, gy, gz = (blkx-1)*bx + tx, (blky-1)*by + ty, (blkz-1)*bz + tz
             if (gx > lengths[1]) || (gy > lengths[2]) || (gz > lengths[3]) continue end
             P = (ranges[1][gx], ranges[2][gy], ranges[3][gz])
+            j = inplace_buffer_index(tx, ty, tz, bx, by, bz, blkx, blky, blkz, nbx, nby, e)
+            if (j != 0) && inbounds(T, P .+ w)                                                         # save of the old value of an edge point
+                if layout === :compact buf[j] = T[(P .+ w)...] else buf[(P .+ w)...] = T[(P .+ w)...] end
+            end
             v = newvalue(T, P)
-            if !isnothing(v) push!(writes, (P, v, inplace_buffer_index(tx, ty, tz, bx, by, bz, blkx, blky, blkz, nbx, nby, e))) end
+            if !isnothing(v) push!(writes, (P, v, j)) end
         end
         for (P, v, j) in writes
             if     j == 0                 T[(P .+ w)...] = v
@@ -74,8 +86,8 @@ function simulate_inplace(T0, reads, w, ranges, bdims, layout; seed=1)
             end
         end
     end
-    for gz in 1:lengths[3], gy in 1:lengths[2], gx in 1:lengths[1]
-        inplace_copy_point!(T, buf, false, ranges, w, e, bdims, (nbx, nby), Val(layout), gx, gy, gz)   # commit
+    for blkz in 1:nbz, blky in 1:nby, blkx in 1:nbx, li in 1:inplace_nb_edgepoints(bx, by, bz, e)    # commit
+        inplace_commit_entry!(T, buf, ranges, w, e, bdims, (nbx, nby), Val(layout), li, blkx, blky, blkz)
     end
     return T, Tref
 end
@@ -124,6 +136,11 @@ const STENCILS = [ # (name, read offsets, write location)
     @testset "compact buffer index is a bijection onto 1:length" begin
         for e in ((1,1,1,1,1,1), (0,2,1,0,3,0), (4,0,0,0,2,3), (40,0,0,0,0,0), (5,5,5,5,5,5), (0,0,0,0,0,0)), (bx, by, bz) in ((8,4,5), (4,4,3), (3,2,2), (1,1,1))
             @test check_bijection(bx, by, bz, 3, 2, 2, e)
+        end
+    end
+    @testset "edge point enumeration is the inverse of the buffer index" begin
+        for e in ((1,1,1,1,1,1), (0,2,1,0,3,0), (4,0,0,0,2,3), (40,0,0,0,0,0), (5,5,5,5,5,5), (0,0,0,0,0,0)), (bx, by, bz) in ((8,4,5), (4,4,3), (3,2,2), (1,1,1), (32,4,32))
+            @test check_edge_point_inverse(bx, by, bz, e)
         end
     end
     @testset "simulated in-place update equals two-array update ($name, layout=$layout)" for (name, reads, w) in STENCILS, layout in (:compact, :full)

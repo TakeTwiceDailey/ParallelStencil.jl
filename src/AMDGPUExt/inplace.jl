@@ -1,18 +1,18 @@
-## COPY KERNEL FOR IN-PLACE UPDATES (pre-copy of the edge points to the side buffer and commit; see src/inplace.jl)
+## COMMIT KERNEL FOR IN-PLACE UPDATES (copy of the deferred edge points from the side buffer into the array; see src/inplace.jl)
 
-function inplace_copy_kernel_amdgpu!(A, buf, to_buffer::Bool, ranges, w, e, bdims, nblocks_xy, layout::Val)
-    gx = (AMDGPU.workgroupIdx().x - 1) * AMDGPU.workgroupDim().x + AMDGPU.workitemIdx().x
-    gy = (AMDGPU.workgroupIdx().y - 1) * AMDGPU.workgroupDim().y + AMDGPU.workitemIdx().y
-    gz = (AMDGPU.workgroupIdx().z - 1) * AMDGPU.workgroupDim().z + AMDGPU.workitemIdx().z
-    if (gx <= length(ranges[1])) && (gy <= length(ranges[2])) && (gz <= length(ranges[3]))
-        ParallelStencil.inplace_copy_point!(A, buf, to_buffer, ranges, w, e, bdims, nblocks_xy, layout, gx, gy, gz)
+# One workgroup per brick of the memory-optimized kernel; the workitems iterate over the edge points of the brick.
+function inplace_commit_kernel_amdgpu!(A, buf, ranges, w, ::Val{e}, ::Val{bdims}, nblocks_xy, layout::Val) where {e, bdims}
+    blkx, blky, blkz = Int(AMDGPU.workgroupIdx().x), Int(AMDGPU.workgroupIdx().y), Int(AMDGPU.workgroupIdx().z)
+    nbe = ParallelStencil.inplace_nb_edgepoints(bdims[1], bdims[2], bdims[3], e)
+    li  = Int(AMDGPU.workitemIdx().x)
+    while li <= nbe
+        ParallelStencil.inplace_commit_entry!(A, buf, ranges, w, e, bdims, nblocks_xy, layout, li, blkx, blky, blkz)
+        li += Int(AMDGPU.workgroupDim().x)
     end
     return nothing
 end
 
-function ParallelStencil.inplace_copy_backend!(::Val{:AMDGPU}, A, buf, to_buffer::Bool, ranges, w, e, bdims, nblocks_xy, layout::Val, stream)
-    nthreads = (32, 8, 1)
-    nblocks  = cld.(length.(ranges), nthreads)
-    AMDGPU.@roc gridsize=nblocks groupsize=nthreads stream=stream inplace_copy_kernel_amdgpu!(A, buf, to_buffer, ranges, w, e, bdims, nblocks_xy, layout)
+function ParallelStencil.inplace_commit_backend!(::Val{:AMDGPU}, A, buf, ranges, w, e::Val, bdims::Val, nblocks, layout::Val, stream)
+    AMDGPU.@roc gridsize=nblocks groupsize=256 stream=stream inplace_commit_kernel_amdgpu!(A, buf, ranges, w, e, bdims, (nblocks[1], nblocks[2]), layout)
     return nothing
 end

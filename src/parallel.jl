@@ -664,7 +664,7 @@ function parallel_call_memopt(caller::Module, metadata_expr::Union{Symbol,Expr},
     end
 end
 
-# Launch of a memory-optimized kernel with in-place arrays (see src/inplace.jl): pre-copy of the edge points to the side buffers, kernel launch with the side buffers as hidden last argument, commit of the side buffers; all on the same stream.
+# Launch of a memory-optimized kernel with in-place arrays (see src/inplace.jl): kernel launch with the side buffers as hidden last argument and commit of the side buffers; both on the same stream.
 function parallel_call_memopt_inplace(package::Symbol, metadata_expr::Union{Symbol,Expr}, range_arg::Union{Symbol,Expr}, nblocks_var::Symbol, nthreads_var::Symbol, shmem_var::Symbol, kernelcall::Expr, backend_kwargs_expr::Array, async::Bool, configcall_kwarg_expr::Expr)
     stream_kwargs       = filter(x -> x.args[1] == :stream, backend_kwargs_expr)
     other_kwargs        = filter(x -> x.args[1] != :stream, backend_kwargs_expr)
@@ -674,7 +674,7 @@ function parallel_call_memopt_inplace(package::Symbol, metadata_expr::Union{Symb
     arg_vars            = [gensym("arg") for _ in kernelcall.args[2:end]]
     arg_assignments     = [:(local $v = $a) for (v, a) in zip(arg_vars, kernelcall.args[2:end])]
     kernelcall_inplace  = :($(kernelcall.args[1])($(arg_vars...), $bufs_var))
-    copy_args(to_buffer) = :(ParallelStencil.inplace_copy!(Val($(QuoteNode(package))), $arrays_var, $bufs_var, $to_buffer, $ranges_var, Val($metadata_expr.inplace_write_offsets), Val($metadata_expr.inplace_edges), Val($metadata_expr.loopsize), Val($metadata_expr.inplace_layout), $nblocks_var, $nthreads_var, $stream_var))
+    commit_call         = :(ParallelStencil.inplace_commit!(Val($(QuoteNode(package))), $arrays_var, $bufs_var, $ranges_var, Val($metadata_expr.inplace_write_offsets), Val($metadata_expr.inplace_edges), Val($metadata_expr.loopsize), Val($metadata_expr.inplace_layout), $nblocks_var, $nthreads_var, $stream_var))
     setup = quote
         local $stream_var = $stream_expr
         $(arg_assignments...)
@@ -690,9 +690,8 @@ function parallel_call_memopt_inplace(package::Symbol, metadata_expr::Union{Symb
     else
         return quote
             $setup
-            $(copy_args(true))
             @parallel_async memopt=false $configcall_kwarg_expr $range_arg $nblocks_var $nthreads_var shmem=$shmem_var stream=$stream_var $(other_kwargs...) $kernelcall_inplace
-            $(copy_args(false))
+            $commit_call
             $(async ? :(begin end) : ParallelKernel.create_synccall(package, stream_var))
         end
     end
@@ -746,7 +745,7 @@ end
 
 ## FUNCTIONS TO DETERMINE OPTIMIZATION PARAMETERS
 
-determine_nthreads_max_memopt(package::Symbol)  = (package == PKG_AMDGPU) ? NTHREADS_MAX_MEMOPT_AMDGPU : ((package == PKG_CUDA) ? NTHREADS_MAX_MEMOPT_CUDA : ((package == PKG_KERNELABSTRACTIONS) ? NTHREADS_MAX_MEMOPT_KERNELABSTRACTIONS : NTHREADS_MAX_MEMOPT_METAL))
+determine_nthreads_max_memopt(package::Symbol)  = haskey(ENV, "PS_MEMOPT_NTHREADS_MAX") ? parse(Int, ENV["PS_MEMOPT_NTHREADS_MAX"]) : ((package == PKG_AMDGPU) ? NTHREADS_MAX_MEMOPT_AMDGPU : ((package == PKG_CUDA) ? NTHREADS_MAX_MEMOPT_CUDA : ((package == PKG_KERNELABSTRACTIONS) ? NTHREADS_MAX_MEMOPT_KERNELABSTRACTIONS : NTHREADS_MAX_MEMOPT_METAL))) # NOTE: PS_MEMOPT_NTHREADS_MAX is an internal switch for development (benchmarking of thread block shapes); it is read when the @parallel call is expanded.
 determine_loopdim(indices::Union{Symbol,Expr}) = isa(indices,Expr) ? ((length(indices.args)==2) ? 2 : ((length(indices.args)==3) ? 3 : LOOPDIM_NONE)) : LOOPDIM_NONE
 
 function compute_loopsize(package::Symbol)
