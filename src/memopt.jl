@@ -1318,10 +1318,10 @@ function find_rangelimit(offsets_by_z::Dict{Any, Any}, loopdim::Integer; upper=f
         if length(offsets_xy1) == 1
             rangelimit = offsets_z[2]
             oxy1 = offsets_xy1[1]
-            for oz in offsets_z[2:end]
-                offsets_xy = (keys(offsets_by_z[oz])...,)
+            for k in 2:length(offsets_z)-1 # NOTE: k indexes offsets_z (the offsets themselves can be negative); the last offset is never reached as the range limit then remains the one of the previous plane.
+                offsets_xy = (keys(offsets_by_z[offsets_z[k]])...,)
                 if (length(offsets_xy) == 1) && (offsets_xy[1] == oxy1)
-                    rangelimit = offsets_z[oz+1]
+                    rangelimit = offsets_z[k+1]
                 else
                     break
                 end
