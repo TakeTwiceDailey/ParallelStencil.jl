@@ -1132,6 +1132,21 @@ eval(:(
                                     @test all(Array(B2) .== Array(B2_ref))
                                     @test all(Array(C2) .== Array(C2_ref))
                                 end
+                                @testset "@parallel_indices <kernel> (3D, memopt, optranges=(A=(-1:1,-1:1,-2:2),); several single-point z-planes at both ends of the stencil)" begin
+                                    A  = @zeros(64, 8, 9);
+                                    A2 = @zeros(64, 8, 9);
+                                    A2_ref = @zeros(64, 8, 9);
+                                    copy!(A, [ix + (iy-1)*size(A,1) + (iz-1)*size(A,1)*size(A,2) for ix=1:size(A,1), iy=1:size(A,2), iz=1:size(A,3)].^3);
+                                    @parallel_indices (ix,iy,iz) memopt=true loopsize=3 optvars=A optranges=(A=(-1:1,-1:1,-2:2),) function zwide_memopt!(A2, A)
+                                        if (1<ix<size(A,1) && 1<iy<size(A,2) && 2<iz<size(A,3)-1)
+                                            A2[ix,iy,iz] = A[ix,iy,iz-2] + A[ix,iy,iz-1] + A[ix-1,iy,iz] + A[ix+1,iy,iz] + A[ix,iy-1,iz] + A[ix,iy+1,iz] + A[ix,iy,iz+1] + A[ix,iy,iz+2]
+                                        end
+                                        return
+                                    end
+                                    @parallel memopt=true zwide_memopt!(A2, A);
+                                    A2_ref[2:end-1,2:end-1,3:end-2] .= A[2:end-1,2:end-1,1:end-4] .+ A[2:end-1,2:end-1,2:end-3] .+ A[1:end-2,2:end-1,3:end-2] .+ A[3:end,2:end-1,3:end-2] .+ A[2:end-1,1:end-2,3:end-2] .+ A[2:end-1,3:end,3:end-2] .+ A[2:end-1,2:end-1,4:end-1] .+ A[2:end-1,2:end-1,5:end];
+                                    @test all(Array(A2) .== Array(A2_ref))
+                                end
                             end
                             @testset "@parallel memopt <kernel> (nx, ny, nz != x .* threads)" begin
                                 nxyz = (33, 7, 8)
