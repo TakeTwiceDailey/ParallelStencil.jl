@@ -664,34 +664,52 @@ function parallel_call_memopt(caller::Module, metadata_expr::Union{Symbol,Expr},
     end
 end
 
-# Launch of a memory-optimized kernel with in-place arrays (see src/inplace.jl): kernel launch with the side buffers as hidden last argument and commit of the side buffers; both on the same stream.
+# Launch of a memory-optimized kernel with in-place arrays (see src/inplace.jl): slab by slab in z-dimension, kernel launch with the side buffers of the slab as hidden last argument, commit of the side buffers of the slab except for the top z-edge planes, and commit of these planes of the previous slab after the kernel of the slab; all on the same stream.
 function parallel_call_memopt_inplace(package::Symbol, metadata_expr::Union{Symbol,Expr}, range_arg::Union{Symbol,Expr}, nblocks_var::Symbol, nthreads_var::Symbol, shmem_var::Symbol, kernelcall::Expr, backend_kwargs_expr::Array, async::Bool, configcall_kwarg_expr::Expr)
     stream_kwargs       = filter(x -> x.args[1] == :stream, backend_kwargs_expr)
     other_kwargs        = filter(x -> x.args[1] != :stream, backend_kwargs_expr)
     stream_expr         = isempty(stream_kwargs) ? ParallelKernel.default_stream(package) : stream_kwargs[end].args[2]
     launch              = !any(x -> x.args[1] == :launch && x.args[2] === false, backend_kwargs_expr)
-    stream_var, arrays_var, bufs_var, ranges_var = gensym("stream"), gensym("inplace_arrays"), gensym("inplace_buffers"), gensym("inplace_ranges")
+    slab_bricks_override = parse(Int, get(ENV, "PS_INPLACE_SLAB_BRICKS", "0")) # NOTE: internal switch for development (benchmarking of the slab size; read when the @parallel call is expanded); 0: automatic.
+    stream_var, arrays_var, ranges_var, sb_var, nslabs_var = gensym("stream"), gensym("inplace_arrays"), gensym("inplace_ranges"), gensym("inplace_slab_bricks"), gensym("inplace_nslabs")
+    bufs_var, bufs1_var, bufs2_var, bufs_prev_var       = gensym("inplace_buffers"), gensym("inplace_buffers_1"), gensym("inplace_buffers_2"), gensym("inplace_buffers_prev")
+    s_var, ranges_s_var, nblocks_s_var, ranges_prev_var, nblocks_prev_var = gensym("slab"), gensym("inplace_ranges_slab"), gensym("nblocks_slab"), gensym("inplace_ranges_prev"), gensym("nblocks_prev")
     arg_vars            = [gensym("arg") for _ in kernelcall.args[2:end]]
     arg_assignments     = [:(local $v = $a) for (v, a) in zip(arg_vars, kernelcall.args[2:end])]
     kernelcall_inplace  = :($(kernelcall.args[1])($(arg_vars...), $bufs_var))
-    commit_call         = :(ParallelStencil.inplace_commit!(Val($(QuoteNode(package))), $arrays_var, $bufs_var, $ranges_var, Val($metadata_expr.inplace_write_offsets), Val($metadata_expr.inplace_edges), Val($metadata_expr.loopsize), Val($metadata_expr.inplace_layout), $nblocks_var, $nthreads_var, $stream_var))
+    vals                = :(Val($metadata_expr.inplace_write_offsets), Val($metadata_expr.inplace_edges), Val($metadata_expr.loopsize), Val($metadata_expr.inplace_layout)).args
+    commit_call(bufs, ranges, nblocks, part) = :(ParallelStencil.inplace_commit!(Val($(QuoteNode(package))), $arrays_var, $bufs, $ranges, $(vals...), $nblocks, $nthreads_var, $stream_var, $part))
     setup = quote
         local $stream_var = $stream_expr
         $(arg_assignments...)
         local $arrays_var = ParallelStencil.inplace_arrays(Val($metadata_expr.inplace_argspecs), ($(arg_vars...),))
-        local $bufs_var   = ParallelStencil.inplace_buffers($arrays_var, Val($metadata_expr.inplace_layout), Val($metadata_expr.inplace_edges), Val($metadata_expr.loopsize), $nblocks_var, $nthreads_var, $stream_var)
         local $ranges_var = ParallelStencil.ParallelKernel.promote_ranges($range_arg)
+        local $sb_var     = ParallelStencil.inplace_slab_bricks(Val($metadata_expr.inplace_edges), Val($metadata_expr.loopsize), Val($metadata_expr.inplace_layout), $ranges_var, $nblocks_var, $slab_bricks_override)
+        local $nslabs_var = ParallelStencil.inplace_nb_slabs($ranges_var, $sb_var, $metadata_expr.loopsize)
+        local $bufs1_var  = ParallelStencil.inplace_buffers($arrays_var, Val($metadata_expr.inplace_layout), Val($metadata_expr.inplace_edges), Val($metadata_expr.loopsize), ($nblocks_var[1], $nblocks_var[2], $sb_var), $nthreads_var, $stream_var, 1)
     end
     if !launch # NOTE: compile-only case (launch=false).
         return quote
             $setup
+            local $bufs_var = $bufs1_var
             @parallel memopt=false $configcall_kwarg_expr $range_arg $nblocks_var $nthreads_var shmem=$shmem_var stream=$stream_var $(other_kwargs...) $kernelcall_inplace
         end
     else
         return quote
             $setup
-            @parallel_async memopt=false $configcall_kwarg_expr $range_arg $nblocks_var $nthreads_var shmem=$shmem_var stream=$stream_var $(other_kwargs...) $kernelcall_inplace
-            $commit_call
+            local $bufs2_var = ($nslabs_var > 1) ? ParallelStencil.inplace_buffers($arrays_var, Val($metadata_expr.inplace_layout), Val($metadata_expr.inplace_edges), Val($metadata_expr.loopsize), ($nblocks_var[1], $nblocks_var[2], $sb_var), $nthreads_var, $stream_var, 2) : $bufs1_var
+            local $ranges_prev_var, $nblocks_prev_var = ParallelStencil.inplace_slab($ranges_var, $nblocks_var, 1, $sb_var, $metadata_expr.loopsize)
+            for $s_var = 1:$nslabs_var
+                local $ranges_s_var, $nblocks_s_var = ParallelStencil.inplace_slab($ranges_var, $nblocks_var, $s_var, $sb_var, $metadata_expr.loopsize)
+                local $bufs_var      = isodd($s_var) ? $bufs1_var : $bufs2_var
+                local $bufs_prev_var = isodd($s_var) ? $bufs2_var : $bufs1_var
+                @parallel_async memopt=false $configcall_kwarg_expr $ranges_s_var $nblocks_s_var $nthreads_var shmem=$shmem_var stream=$stream_var $(other_kwargs...) $kernelcall_inplace
+                if $s_var > 1
+                    $(commit_call(bufs_prev_var, ranges_prev_var, nblocks_prev_var, QuoteNode(:top)))
+                end
+                $(commit_call(bufs_var, ranges_s_var, nblocks_s_var, :(($s_var < $nslabs_var) ? :keep_top : :all)))
+                $ranges_prev_var, $nblocks_prev_var = $ranges_s_var, $nblocks_s_var
+            end
             $(async ? :(begin end) : ParallelKernel.create_synccall(package, stream_var))
         end
     end

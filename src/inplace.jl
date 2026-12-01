@@ -9,6 +9,13 @@
 # among the cached offsets), before any write to it; the commit therefore never introduces values that were not written by the kernel.
 # The commit kernel is launched with one thread block per brick and iterates only over the edge points of its brick.
 #
+# Z-slabs: to keep the side buffers small, the kernel is launched slab by slab in z-dimension (a slab is a layer of `slab_bricks` bricks
+# in z), bottom-up, on the same stream. The side buffer of a slab is committed right after the kernel of the slab, except for the top
+# z-edge planes of its top brick, which are read by the next slab (they are therefore part of the edge points); these are committed
+# after the kernel of the next slab. Thus, the side buffers of two slabs are needed at a time (they alternate). The edge points of the
+# bottom bricks of a slab are still deferred, which is not required but harmless. Slabs require the stencil reach in z to be within
+# one brick (`zlo + zhi <= loopsize`) and the compact layout; otherwise, the kernel is launched at once (a single slab).
+#
 # Geometry: the memory-optimized kernel is launched with thread blocks of size (bx, by, 1) and loops over `loopsize` (= bz) points in
 # z-dimension; a thread block covers therefore a brick of (bx, by, bz) points. The local position of a point within its brick is
 # (tx, ty, tz), with 1 <= tx <= bx, etc. For an in-place array with read offsets in [o_min, o_max] (per dimension; including the
@@ -117,17 +124,54 @@ has_inplace(metadata::Module) = isdefined(metadata, :inplace_deferred_optvars) &
 inplace_arrays(::Val{argspecs}, args::Tuple) where {argspecs} = map(spec -> inplace_array(args, spec), argspecs)
 @inline inplace_array(args::Tuple, spec::Tuple{Int,Symbol}) = (spec[2] === :none) ? args[spec[1]] : getproperty(args[spec[1]], spec[2])
 
-function inplace_buffers(arrays::Tuple, ::Val{layout}, ::Val{edges}, ::Val{loopsize}, nblocks, nthreads, stream) where {layout, edges, loopsize}
-    return ntuple(k -> inplace_buffer(arrays[k], k, layout, edges[k], loopsize, nblocks, nthreads, stream), length(arrays))
+function inplace_buffers(arrays::Tuple, ::Val{layout}, ::Val{edges}, ::Val{loopsize}, nblocks, nthreads, stream, parity::Int=1) where {layout, edges, loopsize}
+    return ntuple(k -> inplace_buffer(arrays[k], (k, parity), layout, edges[k], loopsize, nblocks, nthreads, stream), length(arrays))
 end
 
-function inplace_buffer(A, slot::Int, layout::Symbol, e::NTuple{6,Int}, loopsize::Int, nblocks, nthreads, stream)
+function inplace_buffer(A, slot::Tuple{Int,Int}, layout::Symbol, e::NTuple{6,Int}, loopsize::Int, nblocks, nthreads, stream)
     if ndims(A) != 3 @ArgumentError("in-place updates (keyword argument `inplace`): in-place arrays must be three-dimensional (obtained an array with $(ndims(A)) dimensions).") end
     shape = (layout === :compact) ? (inplace_buffer_length(nthreads[1], nthreads[2], loopsize, nblocks[1], nblocks[2], nblocks[3], e),) : size(A)
     key   = (typeof(A), shape, slot, objectid(stream))
     lock(INPLACE_BUFFER_LOCK) do
         get!(() -> similar(A, eltype(A), shape), INPLACE_BUFFER_CACHE, key)
     end
+end
+
+# Number of bricks in z-dimension per slab (see "Z-slabs" above): enough bricks per slab to fill the device (INPLACE_SLAB_MIN_BLOCKS thread blocks), unless overridden (`slab_bricks_override > 0`).
+function inplace_slab_bricks(::Val{edges}, ::Val{loopsize}, ::Val{layout}, ranges, nblocks, slab_bricks_override::Int) where {edges, loopsize, layout}
+    nbz = cld(length(ranges[3]), loopsize)
+    if (layout !== :compact) || any(e -> e[5] + e[6] > loopsize, edges) return nbz end
+    sb = (slab_bricks_override > 0) ? slab_bricks_override : max(1, cld(INPLACE_SLAB_MIN_BLOCKS, Int(nblocks[1])*Int(nblocks[2])))
+    return max(1, min(sb, nbz))
+end
+
+inplace_nb_slabs(ranges, slab_bricks::Int, loopsize::Int) = cld(cld(length(ranges[3]), loopsize), slab_bricks)
+
+# Ranges and number of thread blocks of slab `s`.
+function inplace_slab(ranges, nblocks, s::Int, slab_bricks::Int, loopsize::Int)
+    rz    = ranges[3]
+    first = (s - 1)*slab_bricks*loopsize + 1
+    last  = min(s*slab_bricks*loopsize, length(rz))
+    return (ranges[1], ranges[2], rz[first:last]), (Int(nblocks[1]), Int(nblocks[2]), cld(last - first + 1, loopsize))
+end
+
+# Parts of a commit, as tuples (bricks in z to skip, number of bricks in z, first and last brick-local edge point index, first and last index of a range to skip in the top bricks of the launch): `:all`, `:keep_top` (all but the top z-edge planes of the top bricks, which are read by the next slab) and `:top` (only these planes). The top z-edge planes are contiguous in the brick-local enumeration (see inplace_buffer_index).
+function inplace_commit_parts(part::Symbol, bdims::NTuple{3,Int}, e::NTuple{6,Int}, nbz::Int)
+    bx, by, bz = bdims
+    xlo, xhi, ylo, yhi, zlo, zhi = inplace_clamped_edges(bx, by, bz, e)
+    nbe = inplace_nb_edgepoints(bx, by, bz, e)
+    if     part === :all      return ((0, nbz, 1, nbe, 1, 0),)
+    elseif part === :top      return ((nbz - 1, 1, zlo*bx*by + 1, (zlo + zhi)*bx*by, 1, 0),)
+    elseif part === :keep_top return ((0, nbz, 1, nbe, zlo*bx*by + 1, (zlo + zhi)*bx*by),)
+    else   @ArgumentError("in-place updates: invalid commit part $part.")
+    end
+end
+
+# Number of edge points of a brick in a commit part, and the `idx`-th of them (0-based; `apply_skip`: the brick is a top brick of the launch).
+@inline inplace_commit_count(li_first::Int, li_last::Int, skip_first::Int, skip_last::Int, apply_skip::Bool) = (li_last - li_first + 1) - (apply_skip ? max(skip_last - skip_first + 1, 0) : 0)
+@inline function inplace_commit_li(idx::Int, li_first::Int, skip_first::Int, skip_last::Int, apply_skip::Bool)
+    li = li_first + idx
+    return (apply_skip && (li >= skip_first)) ? li + max(skip_last - skip_first + 1, 0) : li
 end
 
 """
@@ -142,11 +186,15 @@ function free_inplace_buffers!()
     return nothing
 end
 
-function inplace_commit!(::Val{package}, arrays::Tuple, bufs::Tuple, ranges, ::Val{write_offsets}, ::Val{edges}, ::Val{loopsize}, ::Val{layout}, nblocks, nthreads, stream) where {package, write_offsets, edges, loopsize, layout}
+function inplace_commit!(::Val{package}, arrays::Tuple, bufs::Tuple, ranges, ::Val{write_offsets}, ::Val{edges}, ::Val{loopsize}, ::Val{layout}, nblocks, nthreads, stream, part::Symbol=:all) where {package, write_offsets, edges, loopsize, layout}
     bdims = (Int(nthreads[1]), Int(nthreads[2]), Int(loopsize))
     nbs   = (Int(nblocks[1]), Int(nblocks[2]), Int(nblocks[3]))
     for k in 1:length(arrays)
-        inplace_commit_backend!(Val(package), arrays[k], bufs[k], ranges, write_offsets[k], Val(edges[k]), Val(bdims), nbs, Val(layout), stream)
+        for (blkz_skip, nbz_launch, li_first, li_last, skip_first, skip_last) in inplace_commit_parts(part, bdims, edges[k], nbs[3])
+            if (nbz_launch > 0) && (li_first <= li_last)
+                inplace_commit_backend!(Val(package), arrays[k], bufs[k], ranges, write_offsets[k], Val(edges[k]), Val(bdims), nbs, Val(layout), stream, blkz_skip, nbz_launch, li_first, li_last, skip_first, skip_last)
+            end
+        end
     end
     return nothing
 end
