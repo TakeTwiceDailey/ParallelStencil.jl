@@ -630,7 +630,7 @@ end
 function parallel_call_memopt(caller::Module, metadata_expr::Union{Symbol,Expr}, ranges::Union{Symbol,Expr}, kernelcall::Expr, backend_kwargs_expr::Array, async::Bool; memopt::Bool=false, configcall::Expr=kernelcall)
     if haskey(backend_kwargs_expr, :shmem) @KeywordArgumentError("@parallel <kernelcall>: keyword `shmem` is not allowed when memopt=true is set.") end
     package             = get_package(caller)
-    nthreads_x_max      = ParallelKernel.determine_nthreads_x_max(package)
+    nthreads_x_max      = determine_nthreads_x_max_memopt(package)
     nthreads_max_memopt = determine_nthreads_max_memopt(package)
     configcall_kwarg_expr = :(configcall=$configcall)
     numbertype      = get_numbertype(caller) # not :(eltype($(optvars)[1])) # TODO: see how to obtain number type properly for each array: the type of the call call arguments corresponding to the optimization variables should be checked
@@ -717,7 +717,7 @@ end
 
 function parallel_call_memopt_metadata(caller::Module, metadata_expr::Union{Symbol,Expr}, kernelcall::Expr, backend_kwargs_expr::Array, async::Bool; memopt::Bool=false, configcall::Expr=kernelcall)
     package             = get_package(caller)
-    nthreads_x_max      = ParallelKernel.determine_nthreads_x_max(package)
+    nthreads_x_max      = determine_nthreads_x_max_memopt(package)
     nthreads_max_memopt = determine_nthreads_max_memopt(package)
     ranges_var = gensym("ranges")
     quote
@@ -741,7 +741,7 @@ end
 
 function parallel_call_memopt(caller::Module, kernelcall::Expr, backend_kwargs_expr::Array, async::Bool; memopt::Bool=false, configcall::Expr=kernelcall)
     package             = get_package(caller)
-    nthreads_x_max      = ParallelKernel.determine_nthreads_x_max(package)
+    nthreads_x_max      = determine_nthreads_x_max_memopt(package)
     nthreads_max_memopt = determine_nthreads_max_memopt(package)
     metadata_call       = create_metadata_call(configcall)
     metadata_var = gensym("metadata")
@@ -763,6 +763,7 @@ end
 
 ## FUNCTIONS TO DETERMINE OPTIMIZATION PARAMETERS
 
+determine_nthreads_x_max_memopt(package::Symbol) = haskey(ENV, "PS_MEMOPT_NTHREADS_X_MAX") ? parse(Int, ENV["PS_MEMOPT_NTHREADS_X_MAX"]) : ParallelKernel.determine_nthreads_x_max(package) # NOTE: PS_MEMOPT_NTHREADS_X_MAX is an internal switch for development (benchmarking of thread block shapes); it is read when the @parallel call is expanded.
 determine_nthreads_max_memopt(package::Symbol)  = haskey(ENV, "PS_MEMOPT_NTHREADS_MAX") ? parse(Int, ENV["PS_MEMOPT_NTHREADS_MAX"]) : ((package == PKG_AMDGPU) ? NTHREADS_MAX_MEMOPT_AMDGPU : ((package == PKG_CUDA) ? NTHREADS_MAX_MEMOPT_CUDA : ((package == PKG_KERNELABSTRACTIONS) ? NTHREADS_MAX_MEMOPT_KERNELABSTRACTIONS : NTHREADS_MAX_MEMOPT_METAL))) # NOTE: PS_MEMOPT_NTHREADS_MAX is an internal switch for development (benchmarking of thread block shapes); it is read when the @parallel call is expanded.
 determine_loopdim(indices::Union{Symbol,Expr}) = isa(indices,Expr) ? ((length(indices.args)==2) ? 2 : ((length(indices.args)==3) ? 3 : LOOPDIM_NONE)) : LOOPDIM_NONE
 
