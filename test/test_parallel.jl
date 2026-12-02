@@ -1686,8 +1686,10 @@ eval(:(
                     metadata_symbols = sort(setdiff(names(metadata; all=true), names(metadata)))
                     @test metadata isa Module
                     @test length(names(metadata)) == 1
-                    @test metadata_symbols == [:explicit_optranges_drop_by_count_syms, :explicit_optranges_drop_front_syms, :explicit_optranges_length_syms, :is_parallel_kernel, :loopdim, :loopsize, :loopsizes, :memopt, :nb_parallel_indices, :nonconst_metadata, :offset_maxs, :offset_mins, :offsets, :optranges, :optranges_drop_by_access_count, :optranges_drop_front, :optranges_length, :optranges_z, :optvars, :shmem_dim1, :shmem_dim2, :shmem_optvars, :shmem_spans, :stencilranges, :use_any_shmem, :use_shmemhalos, :useprivate]
+                    @test metadata_symbols == [:explicit_optranges_drop_by_count_syms, :explicit_optranges_drop_front_syms, :explicit_optranges_length_syms, :inplace_argspecs, :inplace_edges, :inplace_optvars, :inplace_write_offsets, :is_parallel_kernel, :loopdim, :loopsize, :loopsizes, :memopt, :nb_parallel_indices, :nonconst_metadata, :offset_maxs, :offset_mins, :offsets, :optranges, :optranges_drop_by_access_count, :optranges_drop_front, :optranges_length, :optranges_z, :optvars, :shmem_dim1, :shmem_dim2, :shmem_optvars, :shmem_spans, :stencilranges, :use_any_shmem, :use_shmemhalos, :useprivate]
                     @test metadata.is_parallel_kernel == false
+                    @test metadata.inplace_optvars == ()
+                    @test ParallelStencil.has_inplace(metadata) == false
                     @test metadata.loopdim == 3
                     @test metadata.loopsize == 3
                     @test metadata.loopsizes == (1, 1, 3)
@@ -1913,6 +1915,233 @@ eval(:(
                         A2[ix, iy, iz, iw] = A[ix, iy, iz, iw]
                         return
                     end))
+                end;
+            end;
+            @reset_parallel_stencil()
+        end;
+        @testset "8. in-place updates (keyword argument `inplace`)" begin
+            @init_parallel_stencil($package, $FloatDefault, 3, nonconst_metadata=true)
+            @static if $package != $PKG_KERNELABSTRACTIONS
+                @testset "declaration (inplace)" begin
+                    # NOTE: the package is passed explicitly, as these functions run after the module has been reset.
+                    @static if $package in [$PKG_CUDA, $PKG_AMDGPU]
+                        @testset "valid declarations: in-place arrays are read from on-chip memory only" begin
+                            expr = parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T),
+                            :(function diffusion_inplace!(T, dt)
+                                T[ix,iy,iz] = T[ix,iy,iz] + dt*(T[ix-1,iy,iz] + T[ix+1,iy,iz] + T[ix,iy-1,iz] + T[ix,iy+1,iz] + T[ix,iy,iz-1] + T[ix,iy,iz+1] - 6*T[ix,iy,iz])
+                                return
+                            end); package=$(QuoteNode(package)))
+                            s = prettystring(expr)
+                            @test occursin("T[ix, iy, iz] = ", s)
+                            @test !occursin("T[ix - 1, iy, iz]", s) && !occursin("T[ix + 1, iy, iz]", s) && !occursin("T[ix, iy - 1, iz]", s) && !occursin("T[ix, iy + 1, iz]", s)
+                            @test !occursin(string(ParallelStencil.INPLACE_WRITE_MARKER), s)
+                            expr = parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=(U, dU)),
+                            :(function lsrk_stage!(U, dU, a, b, dt)
+                                dU_new       = a*dU[ix,iy,iz] + dt*(U[ix-1,iy,iz] - 2*U[ix,iy,iz] + U[ix+1,iy,iz])
+                                dU[ix,iy,iz] = dU_new
+                                U[ix,iy,iz]  = U[ix,iy,iz] + b*dU_new
+                                return
+                            end); package=$(QuoteNode(package)))
+                            s = prettystring(expr)
+                            @test occursin("dU[ix, iy, iz] = dU_new", s)
+                            @test occursin("U[ix, iy, iz] = ", s)
+                            @test !occursin("U[ix - 1, iy, iz]", s) && !occursin("U[ix + 1, iy, iz]", s)
+                            expr = parallel(LineNumberNode(@__LINE__, Symbol(@__FILE__)), @__MODULE__, :(ndims=3), :(memopt=true), :(inplace=T),
+                            :(function diffusion_inplace_fd!(T, dt)
+                                @inn(T) = @inn(T) + dt*(@d2_xi(T) + @d2_yi(T) + @d2_zi(T))
+                                return
+                            end); package=$(QuoteNode(package)))
+                            s = prettystring(expr)
+                            @test occursin("T[$ix_s + 1, $iy_s + 1, $iz_s + 1] = ", s)
+                            @test !occursin("T[$ix_s + 2, $iy_s + 1, $iz_s + 1]", s) && !occursin("T[$ix_s, $iy_s + 1, $iz_s + 1]", s)
+                        end;
+                        @testset "invalid declarations" begin
+                            @test_throws KeywordArgumentError   parallel_indices(:((ix, iy, iz)), :(inplace=T),                                      :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; return end); package=$(QuoteNode(package)))
+                            @test_throws KeywordArgumentError   parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=(T,T)),                 :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; return end); package=$(QuoteNode(package)))
+                            @test_throws KeywordArgumentError   parallel_indices(:((ix, iy, iz)), :(memopt=true), :(padding=true), :(inplace=T),    :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; return end); package=$(QuoteNode(package)))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy)), :(ndims=2), :(memopt=true), :(loopdim=2), :(inplace=T), :(function f!(T) T[ix,iy] = T[ix+1,iy]; return end); package=$(QuoteNode(package)))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(optvars=T), :(inplace=T),    :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; return end); package=$(QuoteNode(package)))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T), :(optranges_length=(T=2,)), :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; return end); package=$(QuoteNode(package)))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T), :(optranges=(T=(-1:1,0:0,0:0),)), :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; return end); package=$(QuoteNode(package)))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T),                  :(function f!(T) T[ix,iy,iz] += T[ix+1,iy,iz]; return end); package=$(QuoteNode(package)))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T),                  :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; T[ix+1,iy,iz] = 0.0; return end); package=$(QuoteNode(package)))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T),                  :(function f!(T, B) B[ix,iy,iz] = T[ix+1,iy,iz]; return end); package=$(QuoteNode(package)))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T),                  :(function f!(T) T[ix,iy,iz] = T[1,iy,iz]; return end); package=$(QuoteNode(package)))
+                            @test_throws IncoherentArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=(U,dU)),             :(function f!(U, dU, a, b) dU[ix,iy,iz] = a*dU[ix,iy,iz] + U[ix+1,iy,iz]; U[ix,iy,iz] = U[ix,iy,iz] + b*dU[ix,iy,iz]; return end); package=$(QuoteNode(package)))
+                        end;
+                    else
+                        @test_throws KeywordArgumentError parallel_indices(:((ix, iy, iz)), :(memopt=true), :(inplace=T), :(function f!(T) T[ix,iy,iz] = T[ix+1,iy,iz]; return end); package=$(QuoteNode(package)))
+                    end
+                end;
+            end;
+            @static if $package in [$PKG_CUDA, $PKG_AMDGPU]
+                @testset "runtime: in-place updates equal two-array updates" begin # NOTE: the array sizes span several thread blocks in every dimension.
+                    dt = $FloatDefault(0.1)
+                    @parallel_indices (ix,iy,iz) function ip_diff7_ref!(T2, T, dt)
+                        if (1<ix<size(T,1) && 1<iy<size(T,2) && 1<iz<size(T,3))
+                            T2[ix,iy,iz] = T[ix,iy,iz] + dt*(T[ix-1,iy,iz] + T[ix+1,iy,iz] + T[ix,iy-1,iz] + T[ix,iy+1,iz] + T[ix,iy,iz-1] + T[ix,iy,iz+1] - 6*T[ix,iy,iz])
+                        end
+                        return
+                    end
+                    @parallel_indices (ix,iy,iz) memopt=true inplace=T function ip_diff7!(T, dt)
+                        if (1<ix<size(T,1) && 1<iy<size(T,2) && 1<iz<size(T,3))
+                            T[ix,iy,iz] = T[ix,iy,iz] + dt*(T[ix-1,iy,iz] + T[ix+1,iy,iz] + T[ix,iy-1,iz] + T[ix,iy+1,iz] + T[ix,iy,iz-1] + T[ix,iy,iz+1] - 6*T[ix,iy,iz])
+                        end
+                        return
+                    end
+                    @parallel_indices (ix,iy,iz) memopt=true loopsize=3 inplace=T function ip_diff7_ls3!(T, dt)
+                        if (1<ix<size(T,1) && 1<iy<size(T,2) && 1<iz<size(T,3))
+                            T[ix,iy,iz] = T[ix,iy,iz] + dt*(T[ix-1,iy,iz] + T[ix+1,iy,iz] + T[ix,iy-1,iz] + T[ix,iy+1,iz] + T[ix,iy,iz-1] + T[ix,iy,iz+1] - 6*T[ix,iy,iz])
+                        end
+                        return
+                    end
+                    @testset "@parallel_indices, 7-point stencil" begin
+                        for (nxyz, ip_kernel!) in (((64, 16, 23), ip_diff7_ls3!), ((96, 24, 50), ip_diff7!), ((128, 32, 70), ip_diff7!))
+                            T0 = @rand(nxyz...)
+                            T  = copy(T0)
+                            Tr = copy(T0)
+                            Tr2 = copy(T0)
+                            for step = 1:5
+                                @parallel ip_kernel!(T, dt)
+                                @parallel ip_diff7_ref!(Tr2, Tr, dt)
+                                Tr, Tr2 = Tr2, Tr
+                            end
+                            @test Array(T) == Array(Tr)
+                        end
+                    end
+                    @testset "@parallel_async" begin
+                        T0 = @rand(96, 24, 50)
+                        T  = copy(T0)
+                        Tr = copy(T0)
+                        @parallel_async ip_diff7!(T, dt)
+                        @synchronize()
+                        @parallel ip_diff7_ref!(Tr, T0, dt)
+                        @test Array(T) == Array(Tr)
+                    end
+                    @testset "@parallel_indices, asymmetric stencil (x-z, y-shift)" begin
+                        @parallel_indices (ix,iy,iz) function ip_asym_ref!(T2, T, dt)
+                            if (4<ix && iy+2<=size(T,2) && 2<iz && iz+3<=size(T,3))
+                                T2[ix,iy,iz] = T[ix,iy,iz] + dt*(T[ix-4,iy+2,iz-2] + 2*T[ix-1,iy+2,iz+3] - 3*T[ix,iy,iz])
+                            end
+                            return
+                        end
+                        @parallel_indices (ix,iy,iz) memopt=true loopsize=4 inplace=T function ip_asym!(T, dt)
+                            if (4<ix && iy+2<=size(T,2) && 2<iz && iz+3<=size(T,3))
+                                T[ix,iy,iz] = T[ix,iy,iz] + dt*(T[ix-4,iy+2,iz-2] + 2*T[ix-1,iy+2,iz+3] - 3*T[ix,iy,iz])
+                            end
+                            return
+                        end
+                        T0 = @rand(96, 24, 37)
+                        T  = copy(T0)
+                        Tr = copy(T0)
+                        @parallel ip_asym!(T, dt)
+                        @parallel ip_asym_ref!(Tr, T0, dt)
+                        @test Array(T) == Array(Tr)
+                    end
+                    @testset "@parallel_indices, one-sided z-stencil (reads below the written plane only)" begin
+                        @parallel_indices (ix,iy,iz) function ip_upwind_ref!(T2, T)
+                            if (iz > 2) T2[ix,iy,iz] = 0.5*T[ix,iy,iz-1] + 0.5*T[ix,iy,iz-2] end
+                            return
+                        end
+                        @parallel_indices (ix,iy,iz) memopt=true loopsize=3 inplace=T function ip_upwind!(T)
+                            if (iz > 2) T[ix,iy,iz] = 0.5*T[ix,iy,iz-1] + 0.5*T[ix,iy,iz-2] end
+                            return
+                        end
+                        T0 = @rand(64, 16, 29)
+                        T  = copy(T0)
+                        Tr = copy(T0)
+                        @parallel ip_upwind!(T)
+                        @parallel ip_upwind_ref!(Tr, T0)
+                        @test Array(T) == Array(Tr)
+                    end
+                    @testset "@parallel_indices, in-place array and read-only stencil array" begin
+                        @parallel_indices (ix,iy,iz) function ip_varcoef_ref!(T2, T, K, dt)
+                            if (1<ix<size(T,1) && 1<iz<size(T,3))
+                                T2[ix,iy,iz] = T[ix,iy,iz] + dt*(K[ix+1,iy,iz]*(T[ix+1,iy,iz]-T[ix,iy,iz]) - K[ix,iy,iz]*(T[ix,iy,iz]-T[ix-1,iy,iz]) + K[ix,iy,iz+1]*(T[ix,iy,iz+1]-T[ix,iy,iz]) - K[ix,iy,iz]*(T[ix,iy,iz]-T[ix,iy,iz-1]))
+                            end
+                            return
+                        end
+                        @parallel_indices (ix,iy,iz) memopt=true inplace=T function ip_varcoef!(T, K, dt)
+                            if (1<ix<size(T,1) && 1<iz<size(T,3))
+                                T[ix,iy,iz] = T[ix,iy,iz] + dt*(K[ix+1,iy,iz]*(T[ix+1,iy,iz]-T[ix,iy,iz]) - K[ix,iy,iz]*(T[ix,iy,iz]-T[ix-1,iy,iz]) + K[ix,iy,iz+1]*(T[ix,iy,iz+1]-T[ix,iy,iz]) - K[ix,iy,iz]*(T[ix,iy,iz]-T[ix,iy,iz-1]))
+                            end
+                            return
+                        end
+                        T0 = @rand(96, 24, 50)
+                        K  = @rand(96, 24, 50)
+                        T  = copy(T0)
+                        Tr = copy(T0)
+                        @parallel ip_varcoef!(T, K, dt)
+                        @parallel ip_varcoef_ref!(Tr, T0, K, dt)
+                        @test Array(T) == Array(Tr)
+                    end
+                    @testset "@parallel_indices, low-storage Runge-Kutta stages (stencil and pointwise in-place arrays)" begin
+                        @parallel_indices (ix,iy,iz) function ip_lsrk_ref!(U2, dU2, U, dU, a, b, dt)
+                            if (1<ix<size(U,1) && 1<iy<size(U,2) && 1<iz<size(U,3))
+                                dU_new        = a*dU[ix,iy,iz] + dt*(U[ix-1,iy,iz] + U[ix+1,iy,iz] + U[ix,iy-1,iz] + U[ix,iy+1,iz] + U[ix,iy,iz-1] + U[ix,iy,iz+1] - 6*U[ix,iy,iz])
+                                dU2[ix,iy,iz] = dU_new
+                                U2[ix,iy,iz]  = U[ix,iy,iz] + b*dU_new
+                            end
+                            return
+                        end
+                        @parallel_indices (ix,iy,iz) memopt=true inplace=(U, dU) function ip_lsrk!(U, dU, a, b, dt)
+                            if (1<ix<size(U,1) && 1<iy<size(U,2) && 1<iz<size(U,3))
+                                dU_new       = a*dU[ix,iy,iz] + dt*(U[ix-1,iy,iz] + U[ix+1,iy,iz] + U[ix,iy-1,iz] + U[ix,iy+1,iz] + U[ix,iy,iz-1] + U[ix,iy,iz+1] - 6*U[ix,iy,iz])
+                                dU[ix,iy,iz] = dU_new
+                                U[ix,iy,iz]  = U[ix,iy,iz] + b*dU_new
+                            end
+                            return
+                        end
+                        U0  = @rand(96, 24, 50)
+                        U   = copy(U0)
+                        dU  = @zeros(96, 24, 50)
+                        Ur  = copy(U0)
+                        Ur2 = copy(U0)
+                        dUr = @zeros(96, 24, 50)
+                        dUr2 = @zeros(96, 24, 50)
+                        stages = (($FloatDefault(0), $FloatDefault(0.5)), ($FloatDefault(-0.5), $FloatDefault(0.7)), ($FloatDefault(-1.2), $FloatDefault(0.3)))
+                        for (a, b) in stages
+                            @parallel ip_lsrk!(U, dU, a, b, dt)
+                            @parallel ip_lsrk_ref!((Ur2, dUr2, Ur, dUr)..., a, b, dt)
+                            Ur, Ur2   = Ur2, Ur
+                            dUr, dUr2 = dUr2, dUr
+                        end
+                        @test Array(U)  == Array(Ur)
+                        @test Array(dU) == Array(dUr)
+                        Us, dUs = copy(U0), @zeros(96, 24, 50)
+                        for (a, b) in stages # splatted kernel arguments
+                            @parallel ip_lsrk!((Us, dUs)..., a, b, dt)
+                        end
+                        @test Array(Us)  == Array(U)
+                        @test Array(dUs) == Array(dU)
+                    end
+                    @testset "@parallel, FiniteDifferences3D (write location (1,1,1))" begin
+                        @parallel function ip_fd_ref!(T2, T, dt)
+                            @inn(T2) = @inn(T) + dt*(@d2_xi(T) + @d2_yi(T) + @d2_zi(T))
+                            return
+                        end
+                        @parallel memopt=true inplace=T function ip_fd!(T, dt)
+                            @inn(T) = @inn(T) + dt*(@d2_xi(T) + @d2_yi(T) + @d2_zi(T))
+                            return
+                        end
+                        T0  = @rand(66, 18, 41)
+                        T   = copy(T0)
+                        Tr  = copy(T0)
+                        Tr2 = copy(T0)
+                        for step = 1:3
+                            @parallel ip_fd!(T, dt)
+                            @parallel ip_fd_ref!(Tr2, Tr, dt)
+                            Tr, Tr2 = Tr2, Tr
+                        end
+                        @test Array(T) == Array(Tr)
+                    end
+                    @testset "@hide_communication: error for kernels with in-place arrays" begin
+                        T = @rand(64, 16, 23)
+                        @test_throws IncoherentCallError @hide_communication (16, 4, 4) begin
+                            @parallel ip_diff7!(T, dt)
+                            identity(T)
+                        end
+                    end
                 end;
             end;
             @reset_parallel_stencil()
