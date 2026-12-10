@@ -113,6 +113,7 @@ function memopt(metadata_module::Module, is_parallel_kernel::Bool, caller::Modul
                 loopend = loopsize
                 use_any_shmem = false
                 shmem_optvars = ()
+                shmem_multiload = false
                 use_shmemhalos = Dict(A => false for A in optvars)
                 ix, iy = indices
                 ranges = RANGES_VARNAME
@@ -233,6 +234,7 @@ $((
         shmem_index_groups = define_shmem_index_groups(hx1s, hy1s, hx2s, hy2s, optvars, use_shmems, loopdim)
         shmem_vars         = define_shmem_vars(oz_maxs, hx1s, hy1s, hx2s, hy2s, optvars, indices, use_shmems, use_shmem_xs, use_shmem_ys, shmem_index_groups, use_shmemhalos, use_shmemindices, loopdim)
         shmem_exprs        = define_shmem_exprs(shmem_vars, loopdim)
+        shmem_multiload    = use_shmem_multiload(package, (hx1s[A]+hx2s[A], hy1s[A]+hy2s[A]) for A in keys(shmem_vars) if use_shmemhalos[A])
         shmem_z_ranges     = use_optvars ? define_shmem_z_ranges(offsets_by_z, use_shmems, loopdim) : Dict{Any, UnitRange{Int}}()
         shmem_loopentrys   = define_shmem_loopentrys(loopentrys, shmem_z_ranges, offset_mins, loopdim)
         shmem_loopexits    = define_shmem_loopexits(loopend, shmem_z_ranges, offset_maxs, loopdim)
@@ -383,6 +385,7 @@ $((wrap_if(:($i > $(loopentry-1)),
                         if (2*$t_h2 > $n_l && $ix_h2>0 && $ix_h2<=size($A,1) && $iy_h2>0 && $iy_h2<=size($A,2) && 0<$iz+$oz_max<=size($A,3)) 
                             $A_head[$tx_h2,$ty_h2] = $A[$ix_h2,$iy_h2,$iz+$oz_max]
                         end
+$(shmem_multiload ? shmem_extra_loads(A, s, hx1s[A], hy1s[A], oz_max, indices) : NOEXPR)
         end
         ;unless=(loopentry<=mainloopstart)
     )
@@ -620,7 +623,7 @@ $(( # NOTE: the if statement is not needed here as we only deal with registers
     else
         @ArgumentError("memopt: only loopdim=3 is currently supported.")
     end
-    store_metadata(metadata_module, is_parallel_kernel, caller, offset_mins, offset_maxs, offsets, optvars, shmem_optvars, use_any_shmem, loopdim, loopsize, optranges, use_shmemhalos, useprivate, optranges_length_resolved, optranges_drop_front_resolved, optranges_drop_by_count_resolved, explicit_length_syms, explicit_drop_front_syms, explicit_drop_by_count_syms)
+    store_metadata(metadata_module, is_parallel_kernel, caller, offset_mins, offset_maxs, offsets, optvars, shmem_optvars, use_any_shmem, shmem_multiload, loopdim, loopsize, optranges, use_shmemhalos, useprivate, optranges_length_resolved, optranges_drop_front_resolved, optranges_drop_by_count_resolved, explicit_length_syms, explicit_drop_front_syms, explicit_drop_by_count_syms)
     # @show QuoteNode(ParallelKernel.simplify_varnames!(ParallelKernel.remove_linenumbernodes!(deepcopy(body))))
     return body
 end
@@ -979,6 +982,35 @@ function define_shmem_index_groups(hx1s, hy1s, hx2s, hy2s, optvars::Tuple{Vararg
     return shmem_index_groups
 end
 
+# The main loop loads the shared-memory block of an array (thread block plus halo) with two loads per thread, which covers it if it holds at most twice as many cells as there are threads (`compute_nthreads_memopt` checks this). Kernels with wider halos than the default thread block permits get the additional loads of `shmem_extra_loads` instead, which cover blocks of any size: each thread then loads every `nthreads`th cell between the cells covered by the two loads. Kernels with narrower halos are unchanged.
+function use_shmem_multiload(package::Symbol, haloextensions)
+    nthreads_x       = ParallelKernel.determine_nthreads_x_max(package)
+    nthreads_default = (nthreads_x, max(1, determine_nthreads_max_memopt(package) ÷ nthreads_x))
+    return any(2*prod(nthreads_default) < prod(nthreads_default .+ ext) for ext in haloextensions)
+end
+
+function shmem_extra_loads(A, s::Dict, hx1, hy1, oz_max, indices)
+    ix, iy, iz = indices
+    t, tx, ty, ix_t, iy_t = gensym_world("t_x", @__MODULE__), gensym_world("tx_x", @__MODULE__), gensym_world("ty_x", @__MODULE__), gensym_world("ix_x", @__MODULE__), gensym_world("iy_x", @__MODULE__)
+    mode = s[:mode]
+    nthreads = (mode == :xy) ? :(@blockDim().x*@blockDim().y) : (mode == :x) ? :(@blockDim().x) : :(@blockDim().y)
+    txy      = (mode == :xy) ? quote $ty = ($t-1) ÷ $(s[:nx_l]) + 1; $tx = ($t-1) % $(s[:nx_l]) + 1 end :
+               (mode == :x)  ? quote $tx = $t; $ty = @threadIdx().y end :
+                               quote $tx = @threadIdx().x; $ty = $t end
+    return quote
+                        $t = $(s[:t_h]) + $nthreads
+                        while $t + $nthreads <= $(s[:n_l])
+                            $txy
+                            $ix_t = $ix - @threadIdx().x + $tx - $hx1
+                            $iy_t = $iy - @threadIdx().y + $ty - $hy1
+                            if ($ix_t>0 && $ix_t<=size($A,1) && $iy_t>0 && $iy_t<=size($A,2) && 0<$iz+$oz_max<=size($A,3))
+                                $(s[:A_head])[$tx,$ty] = $A[$ix_t,$iy_t,$iz+$oz_max]
+                            end
+                            $t += $nthreads
+                        end
+    end
+end
+
 function define_shmem_vars(oz_maxs::Dict{Any, Any}, hx1s, hy1s, hx2s, hy2s, optvars::Tuple{Vararg{<:Union{Symbol,Expr}}}, indices, use_shmems::Dict{Any, Any}, use_shmem_xs, use_shmem_ys, shmem_index_groups, use_shmemhalos, use_shmemindices, loopdim::Integer)
     ix, iy, iz = indices
     # NOTE: explicit Dict{Any, Dict{Any, Any}} (value Dict{Any, Any}) so that the empty case
@@ -1026,6 +1058,7 @@ function define_shmem_vars(oz_maxs::Dict{Any, Any}, hx1s, hy1s, hx2s, hy2s, optv
                     shmem_vars[A][:ix_h2]  = sym_ix_h2
                     shmem_vars[A][:iy_h]   = sym_iy_h
                     shmem_vars[A][:iy_h2]  = sym_iy_h2
+                    shmem_vars[A][:mode]   = :xy
                 else
                     if use_shmemhalos[A]
                         use_shmem_x, use_shmem_y = use_shmem_xs[A], use_shmem_ys[A]
@@ -1036,6 +1069,7 @@ function define_shmem_vars(oz_maxs::Dict{Any, Any}, hx1s, hy1s, hx2s, hy2s, optv
                             nx_l  = quote @blockDim().x + UInt32($(hx1+hx2)) end                 # NOTE: cast to UInt32 is necessary to avoid promotion, which can lead to a tuple with different integers, resulting in an error.
                             ny_l  = quote @blockDim().y + UInt32($(hy1+hy2)) end                 # ...
                             n_l   = quote $nx_l*$ny_l end
+                            mode  = :xy
                             t_h   = quote (@threadIdx().y-1)*@blockDim().x + @threadIdx().x end  # NOTE: here it must be bx, not @blockDim().x
                             t_h2  = quote $t_h + $nx_l*$ny_l - @blockDim().x*@blockDim().y end
                             ty_h  = quote ($t_h-1) ÷ $nx_l + 1 end
@@ -1060,6 +1094,7 @@ function define_shmem_vars(oz_maxs::Dict{Any, Any}, hx1s, hy1s, hx2s, hy2s, optv
                             iy_h  = quote $iy - @threadIdx().y + $ty_h  - $hy1 end
                             iy_h2 = quote $iy - @threadIdx().y + $ty_h2 - $hy1 end
                             n_l   = nx_l
+                            mode  = :x
                             t_h   = tx_h
                             t_h2  = tx_h2
                         elseif use_shmem_y
@@ -1076,6 +1111,7 @@ function define_shmem_vars(oz_maxs::Dict{Any, Any}, hx1s, hy1s, hx2s, hy2s, optv
                             iy_h  = quote $iy - @threadIdx().y + $ty_h  - $hy1 end
                             iy_h2 = quote $iy - @threadIdx().y + $ty_h2 - $hy1 end
                             n_l   = ny_l
+                            mode  = :y
                             t_h   = ty_h
                             t_h2  = ty_h2
                         end
@@ -1094,6 +1130,7 @@ function define_shmem_vars(oz_maxs::Dict{Any, Any}, hx1s, hy1s, hx2s, hy2s, optv
                         shmem_vars[A][:ix_h2] = ix_h2
                         shmem_vars[A][:iy_h]  = iy_h
                         shmem_vars[A][:iy_h2] = iy_h2
+                        shmem_vars[A][:mode]  = mode
                     else
                         shmem_vars[A][:tx]     = :(@threadIdx().x)
                         shmem_vars[A][:ty]     = :(@threadIdx().y)
@@ -1321,7 +1358,7 @@ function wrap_loop(index::Symbol, range::UnitRange, block::Expr; unroll=false)
     end
 end
 
-function store_metadata(metadata_module::Module, is_parallel_kernel::Bool, caller::Module, offset_mins::Dict{<:Any, <:Tuple},     offset_maxs::Dict{<:Any, <:Tuple}, offsets::Dict{<:Any, <:Dict}, optvars::Tuple{Vararg{<:Union{Symbol,Expr}}}, shmem_optvars::Tuple{Vararg{<:Union{Symbol,Expr}}}, use_any_shmem::Bool, loopdim::Integer, loopsize::Integer, optranges::Dict{Any, Any}, use_shmemhalos, useprivate::Bool, optranges_length::NamedTuple, optranges_drop_front::NamedTuple, optranges_drop_by_access_count::NamedTuple, explicit_length_syms, explicit_drop_front_syms, explicit_drop_by_count_syms)
+function store_metadata(metadata_module::Module, is_parallel_kernel::Bool, caller::Module, offset_mins::Dict{<:Any, <:Tuple},     offset_maxs::Dict{<:Any, <:Tuple}, offsets::Dict{<:Any, <:Dict}, optvars::Tuple{Vararg{<:Union{Symbol,Expr}}}, shmem_optvars::Tuple{Vararg{<:Union{Symbol,Expr}}}, use_any_shmem::Bool, shmem_multiload::Bool, loopdim::Integer, loopsize::Integer, optranges::Dict{Any, Any}, use_shmemhalos, useprivate::Bool, optranges_length::NamedTuple, optranges_drop_front::NamedTuple, optranges_drop_by_access_count::NamedTuple, explicit_length_syms, explicit_drop_front_syms, explicit_drop_by_count_syms)
     memopt            = true
     nonconst_metadata = get_nonconst_metadata(caller)
     stencilranges     = NamedTuple(dotted_expr_to_symbol(A) => begin
@@ -1370,6 +1407,7 @@ function store_metadata(metadata_module::Module, is_parallel_kernel::Bool, calle
             shmem_dim2         = $shmem_dim2
             optranges          = $optranges_meta
             use_any_shmem      = $use_any_shmem
+            shmem_multiload    = $shmem_multiload
             use_shmemhalos     = $use_shmemhalos
             useprivate         = $useprivate
             offset_mins        = $offset_mins_meta
@@ -1399,6 +1437,7 @@ function store_metadata(metadata_module::Module, is_parallel_kernel::Bool, calle
             const shmem_dim2         = $shmem_dim2
             const optranges          = $optranges_meta
             const use_any_shmem      = $use_any_shmem
+            const shmem_multiload    = $shmem_multiload
             const use_shmemhalos     = $use_shmemhalos
             const useprivate         = $useprivate
             const offset_mins        = $offset_mins_meta

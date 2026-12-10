@@ -1147,6 +1147,40 @@ eval(:(
                                     A2_ref[2:end-1,2:end-1,3:end-2] .= A[2:end-1,2:end-1,1:end-4] .+ A[2:end-1,2:end-1,2:end-3] .+ A[1:end-2,2:end-1,3:end-2] .+ A[3:end,2:end-1,3:end-2] .+ A[2:end-1,1:end-2,3:end-2] .+ A[2:end-1,3:end,3:end-2] .+ A[2:end-1,2:end-1,4:end-1] .+ A[2:end-1,2:end-1,5:end];
                                     @test all(Array(A2) .== Array(A2_ref))
                                 end
+                                @testset "@parallel_indices <kernel> (3D, memopt, shared memory halos wider than two loads per thread can fill: x-y-, wide x-y- and y-stencil)" begin
+                                    A  = @zeros(64, 32, 9);
+                                    copy!(A, [ix + (iy-1)*size(A,1) + (iz-1)*size(A,1)*size(A,2) for ix=1:size(A,1), iy=1:size(A,2), iz=1:size(A,3)].^3);
+                                    @parallel_indices (ix,iy,iz) memopt=true loopsize=3 optvars=A optranges=(A=(-3:3,-3:3,-1:1),) function xywide_memopt!(A2, A)
+                                        if (3<ix<size(A,1)-2 && 3<iy<size(A,2)-2 && 1<iz<size(A,3))
+                                            A2[ix,iy,iz] = A[ix-3,iy,iz] + A[ix-2,iy,iz] + A[ix+3,iy,iz] + A[ix,iy-3,iz] + A[ix,iy+1,iz] + A[ix,iy+3,iz] + A[ix,iy,iz-1] + A[ix,iy,iz+1]
+                                        end
+                                        return
+                                    end
+                                    @parallel_indices (ix,iy,iz) memopt=true loopsize=3 optvars=A optranges=(A=(-8:8,-8:8,-1:1),) function xyverywide_memopt!(A2, A)
+                                        if (8<ix<size(A,1)-7 && 8<iy<size(A,2)-7 && 1<iz<size(A,3))
+                                            A2[ix,iy,iz] = A[ix-8,iy,iz] + A[ix+8,iy,iz] + A[ix,iy-8,iz] + A[ix,iy+5,iz] + A[ix,iy+8,iz] + A[ix,iy,iz-1] + A[ix,iy,iz+1]
+                                        end
+                                        return
+                                    end
+                                    @parallel_indices (ix,iy,iz) memopt=true loopsize=3 optvars=A optranges=(A=(0:0,-3:3,-1:1),) function ywide_memopt!(A2, A)
+                                        if (3<iy<size(A,2)-2 && 1<iz<size(A,3))
+                                            A2[ix,iy,iz] = A[ix,iy-3,iz] + A[ix,iy-1,iz] + A[ix,iy+3,iz] + A[ix,iy,iz-1] + A[ix,iy,iz+1]
+                                        end
+                                        return
+                                    end
+                                    A2 = @zeros(64, 32, 9); A2_ref = @zeros(64, 32, 9);
+                                    @parallel memopt=true xywide_memopt!(A2, A);
+                                    A2_ref[4:end-3,4:end-3,2:end-1] .= A[1:end-6,4:end-3,2:end-1] .+ A[2:end-5,4:end-3,2:end-1] .+ A[7:end,4:end-3,2:end-1] .+ A[4:end-3,1:end-6,2:end-1] .+ A[4:end-3,5:end-2,2:end-1] .+ A[4:end-3,7:end,2:end-1] .+ A[4:end-3,4:end-3,1:end-2] .+ A[4:end-3,4:end-3,3:end];
+                                    @test all(Array(A2) .== Array(A2_ref))
+                                    A2 = @zeros(64, 32, 9); A2_ref = @zeros(64, 32, 9);
+                                    @parallel memopt=true xyverywide_memopt!(A2, A);
+                                    A2_ref[9:end-8,9:end-8,2:end-1] .= A[1:end-16,9:end-8,2:end-1] .+ A[17:end,9:end-8,2:end-1] .+ A[9:end-8,1:end-16,2:end-1] .+ A[9:end-8,14:end-3,2:end-1] .+ A[9:end-8,17:end,2:end-1] .+ A[9:end-8,9:end-8,1:end-2] .+ A[9:end-8,9:end-8,3:end];
+                                    @test all(Array(A2) .== Array(A2_ref))
+                                    A2 = @zeros(64, 32, 9); A2_ref = @zeros(64, 32, 9);
+                                    @parallel memopt=true ywide_memopt!(A2, A);
+                                    A2_ref[:,4:end-3,2:end-1] .= A[:,1:end-6,2:end-1] .+ A[:,3:end-4,2:end-1] .+ A[:,7:end,2:end-1] .+ A[:,4:end-3,1:end-2] .+ A[:,4:end-3,3:end];
+                                    @test all(Array(A2) .== Array(A2_ref))
+                                end
                             end
                             @testset "@parallel memopt <kernel> (nx, ny, nz != x .* threads)" begin
                                 nxyz = (33, 7, 8)
@@ -1686,7 +1720,7 @@ eval(:(
                     metadata_symbols = sort(setdiff(names(metadata; all=true), names(metadata)))
                     @test metadata isa Module
                     @test length(names(metadata)) == 1
-                    @test metadata_symbols == [:explicit_optranges_drop_by_count_syms, :explicit_optranges_drop_front_syms, :explicit_optranges_length_syms, :is_parallel_kernel, :loopdim, :loopsize, :loopsizes, :memopt, :nb_parallel_indices, :nonconst_metadata, :offset_maxs, :offset_mins, :offsets, :optranges, :optranges_drop_by_access_count, :optranges_drop_front, :optranges_length, :optranges_z, :optvars, :shmem_dim1, :shmem_dim2, :shmem_optvars, :shmem_spans, :stencilranges, :use_any_shmem, :use_shmemhalos, :useprivate]
+                    @test metadata_symbols == [:explicit_optranges_drop_by_count_syms, :explicit_optranges_drop_front_syms, :explicit_optranges_length_syms, :is_parallel_kernel, :loopdim, :loopsize, :loopsizes, :memopt, :nb_parallel_indices, :nonconst_metadata, :offset_maxs, :offset_mins, :offsets, :optranges, :optranges_drop_by_access_count, :optranges_drop_front, :optranges_length, :optranges_z, :optvars, :shmem_dim1, :shmem_dim2, :shmem_multiload, :shmem_optvars, :shmem_spans, :stencilranges, :use_any_shmem, :use_shmemhalos, :useprivate]
                     @test metadata.is_parallel_kernel == false
                     @test metadata.loopdim == 3
                     @test metadata.loopsize == 3
@@ -1704,6 +1738,7 @@ eval(:(
                     @test metadata.shmem_spans == (B = (0, 0),)
                     @test metadata.stencilranges == (B = (0:0, 0:0, 0:0),)
                     @test metadata.use_any_shmem == false
+                    @test metadata.shmem_multiload == false
                     @test metadata.use_shmemhalos[:B] == true
                     @parallel_indices (ix, iy, iz) memopt=true loopsize=3 optvars=B optranges=(B=(0:0,0:0,-1:1),) function metadata_memopt_zstencil_probe!(A, B, D)
                         A[ix, iy, iz] = B[ix, iy, iz-1] + B[ix, iy, iz] + B[ix, iy, iz+1] + D[ix, iy, iz, 1]
